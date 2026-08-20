@@ -54,45 +54,6 @@ type ChatMessage = {
   text: string;
 };
 
-const fallbackEvidence: Evidence[] = [
-  {
-    id: "fallback-rmit",
-    projectId: "Q7277002",
-    project: "RMIT Building 8",
-    family: "EDUCATION_AND_RESEARCH",
-    region: "OCEANIA",
-    year: "1993",
-    strategy: "Use a lightweight granite curtain-wall facade",
-    target: "the extension above an existing structure",
-    intention: "Minimise loading on the compromised building below",
-    condition: "existing load-compromised structure",
-    quote: "The upper extension uses an unusually light granite curtain wall.",
-    sourceUrl: "https://en.wikipedia.org/wiki/RMIT_Building_8",
-    imageUrl: "/projects/rmit-building-8.jpg",
-    imageDescriptionUrl: "",
-    imageLicense: "Wikimedia Commons",
-    imageArtist: "",
-  },
-  {
-    id: "fallback-hajj",
-    projectId: "Q140546540",
-    project: "Hajj Terminal",
-    family: "TRANSPORTATION",
-    region: "ASIA",
-    year: "1981",
-    strategy: "Suspend modular fabric roof units over an open ground plane",
-    target: "large seasonal gathering areas",
-    intention: "Provide shade while retaining air movement and spatial openness",
-    condition: "hot climate and intense seasonal use",
-    quote: "A field of lightweight roof modules shelters the terminal concourse.",
-    sourceUrl: "https://en.wikipedia.org/wiki/Hajj_Terminal",
-    imageUrl: "/projects/hajj-terminal.jpg",
-    imageDescriptionUrl: "",
-    imageLicense: "Wikimedia Commons",
-    imageArtist: "",
-  },
-];
-
 const initialTopics: Topic[] = [
   {
     id: "topic-public-ground",
@@ -102,8 +63,8 @@ const initialTopics: Topic[] = [
       {
         id: "query-elevated-public",
         text: "How can elevated programmes preserve public activity below?",
-        status: "complete",
-        evidence: fallbackEvidence,
+        status: "idle",
+        evidence: [],
       },
       {
         id: "query-circulation",
@@ -156,64 +117,171 @@ const stopWords = new Set([
 ]);
 
 const synonyms: Record<string, string[]> = {
-  open: ["public", "accessible", "permeable", "porous", "continuous"],
-  public: ["civic", "community", "shared", "accessible", "gathering"],
-  ground: ["ground-floor", "plaza", "street", "pedestrian", "podium"],
-  elevated: ["raised", "lifted", "pilotis", "suspended"],
-  flood: ["water", "resilience", "raised", "elevated", "drainage"],
-  climate: ["shade", "shading", "ventilation", "thermal", "rain", "sun"],
-  ventilation: ["air", "airflow", "breeze", "porous", "open"],
-  light: ["daylight", "illumination", "window", "skylight"],
-  community: ["public", "civic", "social", "gathering"],
+  open: ["public", "access", "permeable", "porous", "continuity"],
+  public: ["civic", "community", "shared", "access", "gather"],
+  ground: ["ground-floor", "plaza", "street", "pedestrian", "podium", "pilotis"],
+  elevated: ["raised", "lift", "pilotis", "suspend", "stilt"],
+  raised: ["elevated", "lift", "pilotis", "stilt"],
+  flood: ["water", "resilien", "raised", "elevated", "drain"],
+  climate: ["shade", "ventilat", "thermal", "rain", "sun"],
+  ventilat: ["air", "airflow", "breeze", "porous", "open"],
+  light: ["daylight", "illuminat", "window", "skylight"],
+  community: ["public", "civic", "social", "gather"],
+  circulat: ["route", "movement", "passage", "corridor", "access"],
+  material: ["timber", "wood", "brick", "stone", "concrete", "steel", "glass"],
+  waterfront: ["water", "river", "harbour", "shore", "coast"],
+  indoor: ["interior", "inside"],
+  outdoor: ["exterior", "outside", "landscape", "terrace", "courtyard"],
+};
+
+const phraseAliases: Array<[RegExp, string]> = [
+  [/底层架空|首层架空/g, " raised ground floor pilotis "],
+  [/首层开放|底层开放/g, " open public ground floor "],
+  [/公共空间/g, " public civic space "],
+  [/社区活动|公共活动/g, " community public activity "],
+  [/自然通风/g, " natural ventilation airflow "],
+  [/遮阳|遮阴/g, " solar shading shade "],
+  [/防洪|洪水/g, " flood resilience raised "],
+  [/室内外/g, " indoor outdoor transition "],
+  [/滨水/g, " waterfront river landscape "],
+  [/流线|交通组织/g, " circulation movement route "],
+  [/采光|日照/g, " daylight illumination sun "],
+  [/庭院/g, " courtyard open space "],
+  [/半室外/g, " semi outdoor sheltered transition "],
+];
+
+const stemToken = (token: string) => {
+  if (token.length <= 4 || /[^a-z-]/.test(token)) return token;
+  return token
+    .replace(/(ization|isation)$/, "ize")
+    .replace(/(ation|ition|tion|ment|ness)$/, "")
+    .replace(/(ingly|edly|ing|ed)$/, "")
+    .replace(/(ies)$/, "y")
+    .replace(/(es|s)$/, "");
 };
 
 const tokenize = (value: string) =>
-  value
-    .toLowerCase()
+  phraseAliases
+    .reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), value.toLowerCase())
     .replace(/[^\p{L}\p{N}-]+/gu, " ")
     .split(/\s+/)
-    .filter((token) => token.length > 1 && !stopWords.has(token));
+    .filter((token) => token.length > 1 && !stopWords.has(token))
+    .map(stemToken);
 
-const scoreItem = (item: CorpusItem, query: string) => {
+const aliasesFor = (token: string) =>
+  Object.entries(synonyms).find(([key]) => stemToken(key) === token)?.[1] ?? [];
+
+const fieldTokens = (item: CorpusItem) => ({
+  intention: tokenize(item.intention),
+  strategy: tokenize(item.strategy),
+  target: tokenize(item.target),
+  condition: tokenize(item.condition),
+  quote: tokenize(item.quote),
+  project: tokenize(item.project),
+});
+
+const scoreItem = (item: CorpusItem, query: string, rarity: Map<string, number>) => {
   const baseTokens = tokenize(query);
   const queryTokens = new Set(
-    baseTokens.flatMap((token) => [token, ...(synonyms[token] ?? [])]),
+    baseTokens.flatMap((token) => [token, ...aliasesFor(token).map(stemToken)]),
   );
+  const itemTokens = fieldTokens(item);
   const fields = [
-    [item.intention, 4.4],
-    [item.strategy, 3.2],
-    [item.target, 2.1],
-    [item.condition, 1.8],
-    [item.quote, 0.55],
-    [item.project, 0.45],
+    [itemTokens.intention, 4.4],
+    [itemTokens.strategy, 3.2],
+    [itemTokens.target, 2.1],
+    [itemTokens.condition, 1.8],
+    [itemTokens.quote, 0.55],
+    [itemTokens.project, 0.45],
   ] as const;
 
   let score = 0;
-  fields.forEach(([text, weight]) => {
-    const tokens = new Set(tokenize(text));
+  let matchedBaseTokens = 0;
+  fields.forEach(([field, weight]) => {
+    const tokens = new Set(field);
     queryTokens.forEach((token) => {
-      if (tokens.has(token)) score += weight;
+      if (tokens.has(token)) score += weight * (rarity.get(token) ?? 1);
     });
   });
 
+  const allTokens = new Set(Object.values(itemTokens).flat());
+  baseTokens.forEach((token) => {
+    if (allTokens.has(token) || aliasesFor(token).some((alias) => allTokens.has(stemToken(alias)))) {
+      matchedBaseTokens += 1;
+    }
+  });
+  score += matchedBaseTokens * 1.6;
+  if (baseTokens.length > 1 && matchedBaseTokens === baseTokens.length) score += 6;
+
   const normalizedQuery = baseTokens.join(" ");
-  if (normalizedQuery && item.intention.toLowerCase().includes(normalizedQuery)) score += 8;
+  if (normalizedQuery && tokenize(item.intention).join(" ").includes(normalizedQuery)) score += 8;
   return score;
 };
 
+const jaccard = (left: string[], right: string[]) => {
+  const a = new Set(left);
+  const b = new Set(right);
+  const intersection = [...a].filter((token) => b.has(token)).length;
+  const union = new Set([...a, ...b]).size;
+  return union ? intersection / union : 0;
+};
+
+const stableHash = (value: string) => {
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+};
+
 const searchCorpus = (corpus: CorpusItem[], query: string, limit = 8) => {
+  const queryTokens = new Set(
+    tokenize(query).flatMap((token) => [token, ...aliasesFor(token).map(stemToken)]),
+  );
+  const documentFrequency = new Map<string, number>();
+  corpus.forEach((item) => {
+    const tokens = new Set(Object.values(fieldTokens(item)).flat());
+    queryTokens.forEach((token) => {
+      if (tokens.has(token)) documentFrequency.set(token, (documentFrequency.get(token) ?? 0) + 1);
+    });
+  });
+  const rarity = new Map<string, number>();
+  queryTokens.forEach((token) => {
+    const frequency = documentFrequency.get(token) ?? 0;
+    rarity.set(token, 1 + Math.log((corpus.length + 1) / (frequency + 1)) * 0.35);
+  });
+
   const scored = corpus
-    .map((item) => ({ item, score: scoreItem(item, query) }))
+    .map((item) => ({ item, score: scoreItem(item, query, rarity) }))
     .filter((entry) => entry.score > 0)
-    .sort((a, b) => b.score - a.score);
+    .sort((a, b) => b.score - a.score || stableHash(`${query}:${a.item.id}`) - stableHash(`${query}:${b.item.id}`));
 
   const seenProjects = new Set<string>();
+  const selectedStrategies: string[][] = [];
+  const selectedFamilies = new Map<string, number>();
   const results: Evidence[] = [];
-  for (const entry of scored) {
-    if (seenProjects.has(entry.item.projectId)) continue;
-    seenProjects.add(entry.item.projectId);
-    results.push(entry.item);
-    if (results.length === limit) break;
+  const candidates = scored.slice(0, Math.max(120, limit * 12));
+  while (results.length < limit) {
+    const available = candidates.filter((entry) => !seenProjects.has(entry.item.projectId));
+    if (!available.length) break;
+    const maxScore = Math.max(...available.map((entry) => entry.score), 1);
+    const next = available
+      .map((entry) => {
+        const strategy = tokenize(entry.item.strategy);
+        const similarity = selectedStrategies.length
+          ? Math.max(...selectedStrategies.map((tokens) => jaccard(tokens, strategy)))
+          : 0;
+        const familyRepeats = selectedFamilies.get(entry.item.family) ?? 0;
+        const rerankScore = entry.score / maxScore - similarity * 0.28 - familyRepeats * 0.05;
+        return { ...entry, strategy, rerankScore };
+      })
+      .sort((a, b) => b.rerankScore - a.rerankScore || b.score - a.score)[0];
+    if (!next) break;
+    seenProjects.add(next.item.projectId);
+    selectedStrategies.push(next.strategy);
+    selectedFamilies.set(next.item.family, (selectedFamilies.get(next.item.family) ?? 0) + 1);
+    results.push(next.item);
   }
   return results;
 };
@@ -299,11 +367,11 @@ export default function Home() {
 
     patchQuery(queryId, (item) => ({ ...item, status: "running" }));
     window.setTimeout(() => {
-      const results = corpus.length ? searchCorpus(corpus, query.text) : fallbackEvidence;
+      const results = corpus.length ? searchCorpus(corpus, query.text) : [];
       patchQuery(queryId, (item) => ({
         ...item,
         status: "complete",
-        evidence: results.length ? results : fallbackEvidence,
+        evidence: results,
       }));
 
       const leadingIntention = results[0]?.intention;
@@ -321,7 +389,16 @@ export default function Home() {
           {
             id: makeId("message"),
             role: "assistant",
-            text: `The search returned ${results.length || fallbackEvidence.length} precedents. I surfaced one source-supported intention as a possible next exploration axis; it is waiting for your confirmation in the workspace.`,
+            text: `The search returned ${results.length} diverse precedents. I surfaced one source-supported intention as a possible next exploration axis; it is waiting for your confirmation in the workspace.`,
+          },
+        ]);
+      } else {
+        setMessages((items) => [
+          ...items,
+          {
+            id: makeId("message"),
+            role: "assistant",
+            text: "I could not find a source-grounded proposition that directly matches this wording. Try editing the query with a more specific architectural move, intention, or spatial condition.",
           },
         ]);
       }
@@ -585,6 +662,13 @@ export default function Home() {
                                 </button>
                               )}
                             </>
+                          )}
+
+                          {query.status === "complete" && query.evidence.length === 0 && (
+                            <div className="empty-results">
+                              No direct source-grounded match. Edit the query with a more specific
+                              architectural move, intention, or spatial condition.
+                            </div>
                           )}
                         </div>
                         <div className="row-actions">

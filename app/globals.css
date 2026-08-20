@@ -62,6 +62,7 @@ h1 { font-size:28px; font-weight:570; margin-top:6px; }
 .row-actions button:hover { background:#ddded9; color:var(--ink); }
 .row-actions .primary-action { color:var(--accent); font-weight:650; }
 .evidence-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; margin-top:15px; }
+.empty-results { margin-top:14px; padding:13px 15px; border:1px dashed var(--line); border-radius:12px; color:var(--muted); font-size:13px; line-height:1.55; background:rgba(248,248,246,.72); }
 .evidence-card { position:relative; border:1px solid var(--line); border-radius:9px; overflow:hidden; background:#fff; transition:transform .22s cubic-bezier(.2,.8,.2,1),box-shadow .22s,background .18s; }
 .evidence-card:hover { transform:translateY(-2px); box-shadow:0 8px 24px rgba(30,37,31,.07); background:#fafaf7; }
 .image-wrap { position:relative; overflow:hidden; background:#e7e8e3; }
