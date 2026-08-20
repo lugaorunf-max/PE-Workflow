@@ -104,6 +104,9 @@ const initialMessages: ChatMessage[] = [
   },
 ];
 
+const PROJECT_BRIEF = "Develop an inclusive community cultural centre on a flood-prone urban site. The proposal should maintain a publicly accessible ground plane, organise service access without fragmenting civic activity, and use passive climatic strategies to support shaded, naturally ventilated transitional spaces.";
+const STORAGE_KEY = "precedent-studio-state-v3";
+
 const stopWords = new Set([
   "a", "an", "and", "are", "as", "at", "be", "by", "can", "for", "from",
   "how", "in", "into", "is", "of", "on", "or", "the", "their", "through",
@@ -311,12 +314,16 @@ export default function Home() {
 
   useEffect(() => {
     try {
-      const stored = window.localStorage.getItem("precedent-studio-state-v2");
+      const currentStored = window.localStorage.getItem(STORAGE_KEY);
+      const legacyStored = window.localStorage.getItem("precedent-studio-state-v2");
+      const stored = currentStored ?? legacyStored;
       if (stored) {
         const state = JSON.parse(stored);
         if (Array.isArray(state.topics)) setTopics(state.topics);
         if (Array.isArray(state.archivedTopics)) setArchivedTopics(state.archivedTopics);
-        if (Array.isArray(state.proposals)) setProposals(state.proposals);
+        // Version 2 generated a proposal for almost every chat turn. Preserve
+        // legitimate workspace history while dropping those stale suggestions.
+        if (currentStored && Array.isArray(state.proposals)) setProposals(state.proposals);
         if (Array.isArray(state.dismissedSuggestions)) setDismissedSuggestions(state.dismissedSuggestions);
         if (Array.isArray(state.messages)) setMessages(state.messages);
       }
@@ -327,7 +334,7 @@ export default function Home() {
 
   useEffect(() => {
     if (!stateReady) return;
-    window.localStorage.setItem("precedent-studio-state-v2", JSON.stringify({
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({
       topics,
       archivedTopics,
       proposals,
@@ -560,25 +567,6 @@ export default function Home() {
     ));
   };
 
-  const proposeFromChat = (text: string): Proposal => {
-    const lower = text.toLowerCase();
-    if (/flood|water|洪水|雨洪/.test(lower)) {
-      return { id: makeId("proposal"), kind: "topic", title: "Flood Resilience", source: "chat" };
-    }
-    if (/material|reuse|材料|再利用/.test(lower)) {
-      return { id: makeId("proposal"), kind: "topic", title: "Material Reuse", source: "chat" };
-    }
-    return {
-      id: makeId("proposal"),
-      kind: "query",
-      title: /ventilat|通风/.test(lower)
-        ? "How can sheltered public spaces remain naturally ventilated?"
-        : `Which precedents can reframe this intention: “${text.slice(0, 76)}${text.length > 76 ? "…" : ""}”?`,
-      topicId: topics[0]?.id,
-      source: "chat",
-    };
-  };
-
   const submitChat = async (event: FormEvent) => {
     event.preventDefault();
     const text = message.trim();
@@ -586,65 +574,80 @@ export default function Home() {
     setMessages((items) => [...items, { id: makeId("message"), role: "user", text }]);
     setMessage("");
 
-    const addMatch = text.match(/(?:add|create)\s+(?:a\s+)?(?:topic|direction|concept)\s*[:：-]?\s*(.+)/i)
-      ?? text.match(/(?:添加|增加|新建)(.+?)(?:方向|主题|概念)$/);
-    if (addMatch?.[1]) {
-      addTopic(addMatch[1].trim());
-      setMessages((items) => [...items, {
-        id: makeId("message"), role: "assistant", text: `Added “${addMatch[1].trim()}” to the active exploration plan.`,
-      }]);
-      return;
-    }
-
-    const matchedTopic = topics.find((topic) => text.toLowerCase().includes(topic.name.toLowerCase()));
-    if (matchedTopic && /delete|remove|archive|删除|移除|归档/i.test(text)) {
-      archiveTopic(matchedTopic.id, true);
-      setMessages((items) => [...items, {
-        id: makeId("message"), role: "assistant", text: `Archived “${matchedTopic.name}”. Its exploration history remains available.`,
-      }]);
-      return;
-    }
-
-    let nextProposal = proposeFromChat(text);
-    let assistantText = nextProposal.kind === "topic"
-      ? `This sounds like a distinct exploration topic. I proposed “${nextProposal.title}” without changing your active plan.`
-      : "I translated that thought into an editable precedent inquiry. Review, edit, or ignore it before it becomes part of the plan.";
-
     try {
       const response = await fetch("/api/planner", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           message: text,
+          projectBrief: PROJECT_BRIEF,
+          history: messages.slice(-12).map((entry) => ({ role: entry.role, text: entry.text })),
           topics: topics.map((topic) => ({
             id: topic.id,
             name: topic.name,
-            queries: topic.queries.map((query) => query.text),
+            queries: topic.queries.map((query) => ({ id: query.id, text: query.text })),
+          })),
+          savedEvidence: savedEvidence.slice(-8).map((item) => ({
+            id: item.id,
+            project: item.project,
+            strategy: item.strategy,
+            intention: item.intention,
+            quote: item.quote,
           })),
         }),
       });
       const plan = await response.json();
-      if (plan.proposal?.title && (plan.proposal.kind === "topic" || plan.proposal.kind === "query")) {
-        nextProposal = {
+      const command = plan.command;
+      const topicExists = (topicId?: string) => Boolean(topicId && topics.some((topic) => topic.id === topicId));
+      const queryExists = (queryId?: string) => Boolean(queryId && topics.some((topic) => topic.queries.some((query) => query.id === queryId)));
+
+      if (plan.action === "commit_add_topic" && command?.title) {
+        addTopic(command.title);
+      } else if (plan.action === "commit_add_query" && command?.title && topicExists(command.targetTopicId)) {
+        addQuery(command.targetTopicId, command.title);
+      } else if (plan.action === "commit_archive_topic" && topicExists(command?.targetTopicId)) {
+        archiveTopic(command.targetTopicId, true);
+      } else if (plan.action === "commit_archive_query" && queryExists(command?.targetQueryId)) {
+        archiveQuery(command.targetQueryId);
+      } else if (plan.action === "propose_topic" && command?.title) {
+        const suggestion: Proposal = {
           id: makeId("proposal"),
-          kind: plan.proposal.kind,
-          title: plan.proposal.title,
-          topicId: plan.proposal.topicId ?? topics[0]?.id,
+          kind: "topic",
+          title: command.title,
+          reason: command.reason,
           source: "chat",
         };
+        setProposals((items) => items.some((item) => item.title.trim().toLowerCase() === suggestion.title.trim().toLowerCase())
+          ? items
+          : [suggestion, ...items].slice(0, 5));
+      } else if (plan.action === "propose_query" && command?.title && topicExists(command.targetTopicId)) {
+        const suggestion: Proposal = {
+          id: makeId("proposal"),
+          kind: "query",
+          title: command.title,
+          topicId: command.targetTopicId,
+          reason: command.reason,
+          source: "chat",
+        };
+        setProposals((items) => items.some((item) => item.title.trim().toLowerCase() === suggestion.title.trim().toLowerCase())
+          ? items
+          : [suggestion, ...items].slice(0, 5));
       }
-      if (typeof plan.assistant === "string") assistantText = plan.assistant;
+      setMessages((items) => [...items, {
+        id: makeId("message"),
+        role: "assistant",
+        text: typeof plan.assistant === "string" ? plan.assistant : "I could not safely interpret that request, so the workspace was not changed.",
+      }]);
+      if (plan.action === "propose_topic" || plan.action === "propose_query") {
+        window.setTimeout(() => proposalRef.current?.scrollIntoView({ behavior: "smooth", block: "center" }), 120);
+      }
     } catch {
-      // The deterministic local proposal above keeps the demo fully usable offline.
+      setMessages((items) => [...items, {
+        id: makeId("message"),
+        role: "assistant",
+        text: "The design partner is temporarily unavailable. Your workspace has not been changed.",
+      }]);
     }
-
-    setProposals((items) => [nextProposal, ...items].slice(0, 5));
-    setMessages((items) => [...items, {
-      id: makeId("message"),
-      role: "assistant",
-      text: assistantText,
-    }]);
-    window.setTimeout(() => proposalRef.current?.scrollIntoView({ behavior: "smooth", block: "center" }), 120);
   };
 
   return (

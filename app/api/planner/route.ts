@@ -3,7 +3,13 @@ import { NextRequest, NextResponse } from "next/server";
 type PlannerBody = {
   mode?: "chat" | "evidence";
   message?: string;
-  topics?: Array<{ id: string; name: string; queries: string[] }>;
+  projectBrief?: string;
+  history?: Array<{ role: "user" | "assistant"; text: string }>;
+  topics?: Array<{
+    id: string;
+    name: string;
+    queries: Array<{ id: string; text: string }>;
+  }>;
   currentTopic?: { id: string; name: string };
   currentQuery?: { id: string; text: string };
   savedEvidence?: Array<{
@@ -18,32 +24,23 @@ type PlannerBody = {
   dismissedSuggestions?: string[];
 };
 
-const localPlan = (message: string, topics: PlannerBody["topics"]) => {
-  const lower = message.toLowerCase();
-  if (/flood|water|洪水|雨洪/.test(lower)) {
-    return {
-      assistant: "Flood resilience could be made explicit as a separate exploration topic. I have left it as a suggestion for you to accept, edit, or ignore.",
-      proposal: { kind: "topic", title: "Flood Resilience" },
-    };
-  }
-  if (/material|reuse|材料|再利用/.test(lower)) {
-    return {
-      assistant: "Material reuse sounds like a distinct direction rather than a change to an existing inquiry. I have proposed it without changing the active plan.",
-      proposal: { kind: "topic", title: "Material Reuse" },
-    };
-  }
+const localPlan = () => ({
+  mode: "local",
+  action: "reply_only",
+  assistant: "The design partner is temporarily unavailable. Your workspace has not been changed.",
+  command: null,
+});
 
-  return {
-    assistant: "I translated that thought into an editable precedent inquiry. Review it in the workspace before it becomes part of the plan.",
-    proposal: {
-      kind: "query",
-      title: /ventilat|通风/.test(lower)
-        ? "How can sheltered public spaces remain naturally ventilated?"
-        : `Which precedents could help explore “${message.slice(0, 82)}${message.length > 82 ? "…" : ""}”?`,
-      topicId: topics?.[0]?.id,
-    },
-  };
-};
+const chatActions = new Set([
+  "reply_only",
+  "clarify",
+  "commit_add_topic",
+  "commit_add_query",
+  "commit_archive_topic",
+  "commit_archive_query",
+  "propose_topic",
+  "propose_query",
+]);
 
 export async function POST(request: NextRequest) {
   const body = (await request.json()) as PlannerBody;
@@ -53,10 +50,18 @@ export async function POST(request: NextRequest) {
   if (!message) return NextResponse.json({ error: "Message is required" }, { status: 400 });
 
   const apiKey = process.env.DEEPSEEK_API_KEY;
-  if (!apiKey) return NextResponse.json({ mode: "local", ...localPlan(message, body.topics) });
+  if (!apiKey) return NextResponse.json(localPlan());
 
   const topicContext = (body.topics ?? [])
-    .map((topic) => `${topic.id}: ${topic.name}\n- ${topic.queries.join("\n- ")}`)
+    .map((topic) => `${topic.id}: ${topic.name}\n${topic.queries.map((query) => `- ${query.id}: ${query.text}`).join("\n")}`)
+    .join("\n\n");
+  const recentHistory = (body.history ?? [])
+    .slice(-12)
+    .map((entry) => `${entry.role.toUpperCase()}: ${entry.text}`)
+    .join("\n");
+  const savedContext = (body.savedEvidence ?? [])
+    .slice(-8)
+    .map((item) => `${item.id}: ${item.project} | ${item.strategy} -> ${item.intention}\n${item.quote}`)
     .join("\n\n");
 
   try {
@@ -75,16 +80,28 @@ export async function POST(request: NextRequest) {
           {
             role: "system",
             content: [
-              "You are the planning layer of an architectural precedent exploration workspace.",
-              "The user's explicit add/delete commands are already handled elsewhere. For this message, decide whether it suggests one useful new topic or one editable precedent inquiry.",
-              "Do not claim to modify the workspace. Do not invent a precedent. Keep the assistant response to two sentences.",
-              "Return JSON only: {assistant:string, proposal:null|{kind:'topic'|'query', title:string, topicId?:string}}.",
-              "For a query proposal, reuse an existing topicId when possible. A proposal is only pending until the user accepts it.",
+              "You are the conversational design partner and command planner for an architectural precedent workspace.",
+              "Read the project brief, recent conversation, and exact workspace IDs before responding.",
+              "Default to reply_only for questions, discussion, corrections, requests for examples, and ordinary architectural conversation.",
+              "Use clarify when a requested workspace change lacks a usable name or has an ambiguous target. Never turn filler phrases such as 'a new one' into a topic title.",
+              "Use commit_* only when the user explicitly asks to add or archive something. Use propose_* only when the user implies, but does not explicitly request, a genuinely useful workspace change.",
+              "Do not manufacture a proposal merely because the user sent a message. Never invent an ID and never default to the first topic.",
+              "For add_query and propose_query, targetTopicId must be one exact topic ID from CURRENT WORKSPACE. If the target cannot be resolved, use clarify.",
+              "For archive actions, use one exact existing targetTopicId or targetQueryId. If the target cannot be resolved, use clarify.",
+              "Answer in the user's language. Give a substantive answer when the user asks an architectural question. Do not invent a source-grounded precedent.",
+              "Return JSON only with this shape:",
+              "{action:'reply_only'|'clarify'|'commit_add_topic'|'commit_add_query'|'commit_archive_topic'|'commit_archive_query'|'propose_topic'|'propose_query',assistant:string,command:null|{title?:string,targetTopicId?:string,targetQueryId?:string,reason?:string}}.",
             ].join(" "),
           },
           {
             role: "user",
-            content: `CURRENT WORKSPACE\n${topicContext || "No topics yet."}\n\nUSER MESSAGE\n${message}`,
+            content: [
+              `PROJECT BRIEF\n${body.projectBrief || "No brief supplied."}`,
+              `CURRENT WORKSPACE\n${topicContext || "No topics yet."}`,
+              `USER-SAVED EVIDENCE\n${savedContext || "No saved evidence yet."}`,
+              `RECENT CONVERSATION\n${recentHistory || "No prior messages."}`,
+              `CURRENT USER MESSAGE\n${message}`,
+            ].join("\n\n"),
           },
         ],
       }),
@@ -95,9 +112,37 @@ export async function POST(request: NextRequest) {
     const payload = await response.json();
     const content = payload.choices?.[0]?.message?.content;
     const parsed = JSON.parse(content);
-    return NextResponse.json({ mode: "deepseek", ...parsed });
+    const action = chatActions.has(parsed.action) ? parsed.action : "reply_only";
+    const assistant = typeof parsed.assistant === "string" && parsed.assistant.trim()
+      ? parsed.assistant.trim().slice(0, 1800)
+      : "I understood your message, but I could not form a safe workspace action.";
+    const command = parsed.command && typeof parsed.command === "object" ? {
+      title: typeof parsed.command.title === "string" ? parsed.command.title.trim().slice(0, 220) : undefined,
+      targetTopicId: typeof parsed.command.targetTopicId === "string" ? parsed.command.targetTopicId : undefined,
+      targetQueryId: typeof parsed.command.targetQueryId === "string" ? parsed.command.targetQueryId : undefined,
+      reason: typeof parsed.command.reason === "string" ? parsed.command.reason.trim().slice(0, 360) : undefined,
+    } : null;
+
+    const topicIds = new Set((body.topics ?? []).map((topic) => topic.id));
+    const queryIds = new Set((body.topics ?? []).flatMap((topic) => topic.queries.map((query) => query.id)));
+    const needsTopic = action === "commit_add_query" || action === "propose_query" || action === "commit_archive_topic";
+    const needsQuery = action === "commit_archive_query";
+    const needsTitle = action === "commit_add_topic" || action === "commit_add_query" || action === "propose_topic" || action === "propose_query";
+    const invalid = (needsTopic && (!command?.targetTopicId || !topicIds.has(command.targetTopicId)))
+      || (needsQuery && (!command?.targetQueryId || !queryIds.has(command.targetQueryId)))
+      || (needsTitle && !command?.title);
+
+    if (invalid) {
+      return NextResponse.json({
+        mode: "deepseek",
+        action: "clarify",
+        assistant: "I need a specific name or an unambiguous workspace target before I can make that change.",
+        command: null,
+      });
+    }
+    return NextResponse.json({ mode: "deepseek", action, assistant, command });
   } catch {
-    return NextResponse.json({ mode: "local", ...localPlan(message, body.topics) });
+    return NextResponse.json(localPlan());
   }
 }
 
