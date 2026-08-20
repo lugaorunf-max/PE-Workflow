@@ -1,0 +1,706 @@
+"use client";
+
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+
+type CorpusItem = {
+  id: string;
+  projectId: string;
+  project: string;
+  family: string;
+  region: string;
+  year: string;
+  strategy: string;
+  target: string;
+  intention: string;
+  condition: string;
+  quote: string;
+  sourceUrl: string;
+  imageUrl: string;
+  imageDescriptionUrl: string;
+  imageLicense: string;
+  imageArtist: string;
+};
+
+type Evidence = CorpusItem & { saved?: boolean; rejected?: boolean };
+type QueryStatus = "idle" | "running" | "complete";
+
+type ExploreQuery = {
+  id: string;
+  text: string;
+  status: QueryStatus;
+  evidence: Evidence[];
+  showAll?: boolean;
+};
+
+type Topic = {
+  id: string;
+  name: string;
+  expanded: boolean;
+  queries: ExploreQuery[];
+  fresh?: boolean;
+};
+
+type Proposal = {
+  id: string;
+  kind: "query" | "topic";
+  title: string;
+  topicId?: string;
+  source: "chat" | "evidence";
+};
+
+type ChatMessage = {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+};
+
+const fallbackEvidence: Evidence[] = [
+  {
+    id: "fallback-rmit",
+    projectId: "Q7277002",
+    project: "RMIT Building 8",
+    family: "EDUCATION_AND_RESEARCH",
+    region: "OCEANIA",
+    year: "1993",
+    strategy: "Use a lightweight granite curtain-wall facade",
+    target: "the extension above an existing structure",
+    intention: "Minimise loading on the compromised building below",
+    condition: "existing load-compromised structure",
+    quote: "The upper extension uses an unusually light granite curtain wall.",
+    sourceUrl: "https://en.wikipedia.org/wiki/RMIT_Building_8",
+    imageUrl: "/projects/rmit-building-8.jpg",
+    imageDescriptionUrl: "",
+    imageLicense: "Wikimedia Commons",
+    imageArtist: "",
+  },
+  {
+    id: "fallback-hajj",
+    projectId: "Q140546540",
+    project: "Hajj Terminal",
+    family: "TRANSPORTATION",
+    region: "ASIA",
+    year: "1981",
+    strategy: "Suspend modular fabric roof units over an open ground plane",
+    target: "large seasonal gathering areas",
+    intention: "Provide shade while retaining air movement and spatial openness",
+    condition: "hot climate and intense seasonal use",
+    quote: "A field of lightweight roof modules shelters the terminal concourse.",
+    sourceUrl: "https://en.wikipedia.org/wiki/Hajj_Terminal",
+    imageUrl: "/projects/hajj-terminal.jpg",
+    imageDescriptionUrl: "",
+    imageLicense: "Wikimedia Commons",
+    imageArtist: "",
+  },
+];
+
+const initialTopics: Topic[] = [
+  {
+    id: "topic-public-ground",
+    name: "Public Ground Floor",
+    expanded: true,
+    queries: [
+      {
+        id: "query-elevated-public",
+        text: "How can elevated programmes preserve public activity below?",
+        status: "complete",
+        evidence: fallbackEvidence,
+      },
+      {
+        id: "query-circulation",
+        text: "How can public and service circulation coexist at ground level?",
+        status: "idle",
+        evidence: [],
+      },
+    ],
+  },
+  {
+    id: "topic-climate",
+    name: "Climate Response",
+    expanded: false,
+    queries: [
+      {
+        id: "query-climate-edge",
+        text: "How can shaded building edges remain naturally ventilated?",
+        status: "idle",
+        evidence: [],
+      },
+    ],
+  },
+];
+
+const initialMessages: ChatMessage[] = [
+  {
+    id: "message-user-1",
+    role: "user",
+    text: "I want the ground floor to remain open to the community, but the site also has seasonal flooding.",
+  },
+  {
+    id: "message-ai-1",
+    role: "assistant",
+    text: "I would keep Public Ground Floor as the main topic and treat flooding as a condition. The first precedent search also suggests exploring how sheltered public ground can remain ventilated.",
+  },
+];
+
+const initialProposal: Proposal = {
+  id: "proposal-ventilation",
+  kind: "query",
+  title: "How can sheltered public ground maintain natural ventilation?",
+  topicId: "topic-public-ground",
+  source: "evidence",
+};
+
+const stopWords = new Set([
+  "a", "an", "and", "are", "as", "at", "be", "by", "can", "for", "from",
+  "how", "in", "into", "is", "of", "on", "or", "the", "their", "through",
+  "to", "what", "which", "while", "with", "建筑", "如何", "可以", "一个", "什么",
+]);
+
+const synonyms: Record<string, string[]> = {
+  open: ["public", "accessible", "permeable", "porous", "continuous"],
+  public: ["civic", "community", "shared", "accessible", "gathering"],
+  ground: ["ground-floor", "plaza", "street", "pedestrian", "podium"],
+  elevated: ["raised", "lifted", "pilotis", "suspended"],
+  flood: ["water", "resilience", "raised", "elevated", "drainage"],
+  climate: ["shade", "shading", "ventilation", "thermal", "rain", "sun"],
+  ventilation: ["air", "airflow", "breeze", "porous", "open"],
+  light: ["daylight", "illumination", "window", "skylight"],
+  community: ["public", "civic", "social", "gathering"],
+};
+
+const tokenize = (value: string) =>
+  value
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}-]+/gu, " ")
+    .split(/\s+/)
+    .filter((token) => token.length > 1 && !stopWords.has(token));
+
+const scoreItem = (item: CorpusItem, query: string) => {
+  const baseTokens = tokenize(query);
+  const queryTokens = new Set(
+    baseTokens.flatMap((token) => [token, ...(synonyms[token] ?? [])]),
+  );
+  const fields = [
+    [item.intention, 4.4],
+    [item.strategy, 3.2],
+    [item.target, 2.1],
+    [item.condition, 1.8],
+    [item.quote, 0.55],
+    [item.project, 0.45],
+  ] as const;
+
+  let score = 0;
+  fields.forEach(([text, weight]) => {
+    const tokens = new Set(tokenize(text));
+    queryTokens.forEach((token) => {
+      if (tokens.has(token)) score += weight;
+    });
+  });
+
+  const normalizedQuery = baseTokens.join(" ");
+  if (normalizedQuery && item.intention.toLowerCase().includes(normalizedQuery)) score += 8;
+  return score;
+};
+
+const searchCorpus = (corpus: CorpusItem[], query: string, limit = 8) => {
+  const scored = corpus
+    .map((item) => ({ item, score: scoreItem(item, query) }))
+    .filter((entry) => entry.score > 0)
+    .sort((a, b) => b.score - a.score);
+
+  const seenProjects = new Set<string>();
+  const results: Evidence[] = [];
+  for (const entry of scored) {
+    if (seenProjects.has(entry.item.projectId)) continue;
+    seenProjects.add(entry.item.projectId);
+    results.push(entry.item);
+    if (results.length === limit) break;
+  }
+  return results;
+};
+
+const makeId = (prefix: string) =>
+  `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+export default function Home() {
+  const [corpus, setCorpus] = useState<CorpusItem[]>([]);
+  const [topics, setTopics] = useState<Topic[]>(initialTopics);
+  const [archivedTopics, setArchivedTopics] = useState<Topic[]>([]);
+  const [proposals, setProposals] = useState<Proposal[]>([initialProposal]);
+  const [messages, setMessages] = useState<ChatMessage[]>(initialMessages);
+  const [message, setMessage] = useState("");
+  const [modal, setModal] = useState<"brief" | "summary" | null>(null);
+  const [corpusStatus, setCorpusStatus] = useState("Loading corpus…");
+  const [stateReady, setStateReady] = useState(false);
+  const proposalRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    fetch("/data/corpus.json")
+      .then((response) => response.json())
+      .then((payload) => {
+        setCorpus(payload.corpus ?? []);
+        setCorpusStatus(`${payload.count ?? 0} source-grounded propositions`);
+      })
+      .catch(() => setCorpusStatus("Demo corpus unavailable"));
+  }, []);
+
+  useEffect(() => {
+    try {
+      const stored = window.localStorage.getItem("precedent-studio-state-v1");
+      if (stored) {
+        const state = JSON.parse(stored);
+        if (Array.isArray(state.topics)) setTopics(state.topics);
+        if (Array.isArray(state.archivedTopics)) setArchivedTopics(state.archivedTopics);
+        if (Array.isArray(state.proposals)) setProposals(state.proposals);
+        if (Array.isArray(state.messages)) setMessages(state.messages);
+      }
+    } finally {
+      setStateReady(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!stateReady) return;
+    window.localStorage.setItem("precedent-studio-state-v1", JSON.stringify({
+      topics,
+      archivedTopics,
+      proposals,
+      messages,
+    }));
+  }, [archivedTopics, messages, proposals, stateReady, topics]);
+
+  const savedEvidence = useMemo(
+    () =>
+      topics.flatMap((topic) =>
+        topic.queries.flatMap((query) =>
+          query.evidence.filter((item) => item.saved).map((item) => ({ ...item, topic: topic.name })),
+        ),
+      ),
+    [topics],
+  );
+
+  const patchQuery = (
+    queryId: string,
+    patcher: (query: ExploreQuery) => ExploreQuery,
+  ) => {
+    setTopics((current) =>
+      current.map((topic) => ({
+        ...topic,
+        queries: topic.queries.map((query) =>
+          query.id === queryId ? patcher(query) : query,
+        ),
+      })),
+    );
+  };
+
+  const runQuery = (topicId: string, queryId: string) => {
+    const topic = topics.find((item) => item.id === topicId);
+    const query = topic?.queries.find((item) => item.id === queryId);
+    if (!query || query.status === "running") return;
+
+    patchQuery(queryId, (item) => ({ ...item, status: "running" }));
+    window.setTimeout(() => {
+      const results = corpus.length ? searchCorpus(corpus, query.text) : fallbackEvidence;
+      patchQuery(queryId, (item) => ({
+        ...item,
+        status: "complete",
+        evidence: results.length ? results : fallbackEvidence,
+      }));
+
+      const leadingIntention = results[0]?.intention;
+      if (leadingIntention) {
+        const suggestion: Proposal = {
+          id: makeId("proposal"),
+          kind: "query",
+          title: `What other architectural means could support “${leadingIntention}”?`,
+          topicId,
+          source: "evidence",
+        };
+        setProposals((items) => [suggestion, ...items.filter((item) => item.topicId !== topicId)].slice(0, 4));
+        setMessages((items) => [
+          ...items,
+          {
+            id: makeId("message"),
+            role: "assistant",
+            text: `The search returned ${results.length || fallbackEvidence.length} precedents. I surfaced one source-supported intention as a possible next exploration axis; it is waiting for your confirmation in the workspace.`,
+          },
+        ]);
+      }
+    }, 720);
+  };
+
+  const toggleTopic = (topicId: string) => {
+    setTopics((items) => items.map((topic) =>
+      topic.id === topicId ? { ...topic, expanded: !topic.expanded } : topic,
+    ));
+  };
+
+  const toggleEvidence = (queryId: string, evidenceId: string, action: "saved" | "rejected") => {
+    patchQuery(queryId, (query) => ({
+      ...query,
+      evidence: query.evidence.map((item) =>
+        item.id === evidenceId
+          ? { ...item, [action]: !item[action], ...(action === "saved" ? { rejected: false } : { saved: false }) }
+          : item,
+      ),
+    }));
+  };
+
+  const addTopic = (name?: string) => {
+    const topicName = name ?? window.prompt("Topic name");
+    if (!topicName?.trim()) return;
+    const newTopic: Topic = {
+      id: makeId("topic"),
+      name: topicName.trim(),
+      expanded: true,
+      fresh: true,
+      queries: [],
+    };
+    setTopics((items) => [...items, newTopic]);
+    window.setTimeout(() => {
+      setTopics((items) => items.map((item) => item.id === newTopic.id ? { ...item, fresh: false } : item));
+    }, 900);
+  };
+
+  const addQuery = (topicId: string, text?: string) => {
+    const queryText = text ?? window.prompt("Inquiry");
+    if (!queryText?.trim()) return;
+    setTopics((items) => items.map((topic) => topic.id === topicId ? {
+      ...topic,
+      expanded: true,
+      queries: [...topic.queries, {
+        id: makeId("query"),
+        text: queryText.trim(),
+        status: "idle",
+        evidence: [],
+      }],
+    } : topic));
+  };
+
+  const editQuery = (queryId: string) => {
+    const existing = topics.flatMap((topic) => topic.queries).find((query) => query.id === queryId);
+    if (!existing) return;
+    const nextText = window.prompt("Edit inquiry", existing.text);
+    if (!nextText?.trim()) return;
+    patchQuery(queryId, (query) => ({ ...query, text: nextText.trim(), status: "idle", evidence: [] }));
+  };
+
+  const archiveQuery = (queryId: string) => {
+    setTopics((items) => items.map((topic) => ({
+      ...topic,
+      queries: topic.queries.filter((query) => query.id !== queryId),
+    })));
+  };
+
+  const archiveTopic = (topicId: string, skipConfirm = false) => {
+    const topic = topics.find((item) => item.id === topicId);
+    if (!topic) return;
+    if (!skipConfirm && topic.queries.length && !window.confirm(`Archive “${topic.name}” and its exploration history?`)) return;
+    setArchivedTopics((items) => [...items, topic]);
+    setTopics((items) => items.filter((item) => item.id !== topicId));
+  };
+
+  const acceptProposal = (proposal: Proposal) => {
+    if (proposal.kind === "topic") addTopic(proposal.title);
+    else if (proposal.topicId) addQuery(proposal.topicId, proposal.title);
+    setProposals((items) => items.filter((item) => item.id !== proposal.id));
+  };
+
+  const editProposal = (proposal: Proposal) => {
+    const nextTitle = window.prompt("Edit suggestion", proposal.title);
+    if (!nextTitle?.trim()) return;
+    setProposals((items) => items.map((item) =>
+      item.id === proposal.id ? { ...item, title: nextTitle.trim() } : item,
+    ));
+  };
+
+  const proposeFromChat = (text: string): Proposal => {
+    const lower = text.toLowerCase();
+    if (/flood|water|洪水|雨洪/.test(lower)) {
+      return { id: makeId("proposal"), kind: "topic", title: "Flood Resilience", source: "chat" };
+    }
+    if (/material|reuse|材料|再利用/.test(lower)) {
+      return { id: makeId("proposal"), kind: "topic", title: "Material Reuse", source: "chat" };
+    }
+    return {
+      id: makeId("proposal"),
+      kind: "query",
+      title: /ventilat|通风/.test(lower)
+        ? "How can sheltered public spaces remain naturally ventilated?"
+        : `Which precedents can reframe this intention: “${text.slice(0, 76)}${text.length > 76 ? "…" : ""}”?`,
+      topicId: topics[0]?.id,
+      source: "chat",
+    };
+  };
+
+  const submitChat = async (event: FormEvent) => {
+    event.preventDefault();
+    const text = message.trim();
+    if (!text) return;
+    setMessages((items) => [...items, { id: makeId("message"), role: "user", text }]);
+    setMessage("");
+
+    const addMatch = text.match(/(?:add|create)\s+(?:a\s+)?(?:topic|direction|concept)\s*[:：-]?\s*(.+)/i)
+      ?? text.match(/(?:添加|增加|新建)(.+?)(?:方向|主题|概念)$/);
+    if (addMatch?.[1]) {
+      addTopic(addMatch[1].trim());
+      setMessages((items) => [...items, {
+        id: makeId("message"), role: "assistant", text: `Added “${addMatch[1].trim()}” to the active exploration plan.`,
+      }]);
+      return;
+    }
+
+    const matchedTopic = topics.find((topic) => text.toLowerCase().includes(topic.name.toLowerCase()));
+    if (matchedTopic && /delete|remove|archive|删除|移除|归档/i.test(text)) {
+      archiveTopic(matchedTopic.id, true);
+      setMessages((items) => [...items, {
+        id: makeId("message"), role: "assistant", text: `Archived “${matchedTopic.name}”. Its exploration history remains available.`,
+      }]);
+      return;
+    }
+
+    let nextProposal = proposeFromChat(text);
+    let assistantText = nextProposal.kind === "topic"
+      ? `This sounds like a distinct exploration topic. I proposed “${nextProposal.title}” without changing your active plan.`
+      : "I translated that thought into an editable precedent inquiry. Review, edit, or ignore it before it becomes part of the plan.";
+
+    try {
+      const response = await fetch("/api/planner", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: text,
+          topics: topics.map((topic) => ({
+            id: topic.id,
+            name: topic.name,
+            queries: topic.queries.map((query) => query.text),
+          })),
+        }),
+      });
+      const plan = await response.json();
+      if (plan.proposal?.title && (plan.proposal.kind === "topic" || plan.proposal.kind === "query")) {
+        nextProposal = {
+          id: makeId("proposal"),
+          kind: plan.proposal.kind,
+          title: plan.proposal.title,
+          topicId: plan.proposal.topicId ?? topics[0]?.id,
+          source: "chat",
+        };
+      }
+      if (typeof plan.assistant === "string") assistantText = plan.assistant;
+    } catch {
+      // The deterministic local proposal above keeps the demo fully usable offline.
+    }
+
+    setProposals((items) => [nextProposal, ...items].slice(0, 5));
+    setMessages((items) => [...items, {
+      id: makeId("message"),
+      role: "assistant",
+      text: assistantText,
+    }]);
+    window.setTimeout(() => proposalRef.current?.scrollIntoView({ behavior: "smooth", block: "center" }), 120);
+  };
+
+  return (
+    <main className="app-shell">
+      <section className="workspace" aria-label="Exploration workspace">
+        <header className="workspace-header">
+          <div>
+            <span className="eyebrow">Precedent Studio</span>
+            <h1>Exploration workspace</h1>
+          </div>
+          <div className="header-actions">
+            <span className="corpus-status">{corpusStatus}</span>
+            <button className="quiet-button" onClick={() => setModal("summary")}>Generate summary</button>
+          </div>
+        </header>
+
+        <div className="brief-block">
+          <div className="section-label">Project brief</div>
+          <div className="brief-row">
+            <div>
+              <h2>Community Cultural Centre</h2>
+              <p>A flood-aware civic building with an open, continuously public ground floor.</p>
+            </div>
+            <button className="text-button" onClick={() => setModal("brief")}>View brief</button>
+          </div>
+        </div>
+
+        <div className="topics-list">
+          {topics.map((topic) => {
+            const topicProposals = proposals.filter((proposal) => proposal.topicId === topic.id);
+            return (
+              <article className={`topic ${topic.fresh ? "topic-enter" : ""}`} key={topic.id}>
+                <div className="topic-line">
+                  <button className="topic-heading" onClick={() => toggleTopic(topic.id)} aria-expanded={topic.expanded}>
+                    <span className={`chevron ${topic.expanded ? "open" : ""}`}>›</span>
+                    <span>{topic.name}</span>
+                    <span className="topic-count">{topic.queries.length} {topic.queries.length === 1 ? "query" : "queries"}</span>
+                  </button>
+                  <button className="topic-menu" onClick={() => archiveTopic(topic.id)} aria-label={`Archive ${topic.name}`}>•••</button>
+                </div>
+
+                {topic.expanded && (
+                  <div className="topic-content">
+                    {topic.queries.map((query, queryIndex) => (
+                      <div className={`query-row ${query.status}`} key={query.id}>
+                        <div className="query-index">Q{queryIndex + 1}</div>
+                        <div className="query-main">
+                          <p>{query.text}</p>
+                          <div className={`query-meta ${query.status === "idle" ? "muted" : ""}`}>
+                            {query.status === "running" && <><span className="loading-dot" /> Searching source-grounded propositions…</>}
+                            {query.status === "complete" && <><span className="status-dot" /> Completed · {query.evidence.filter((item) => !item.rejected).length} precedents</>}
+                            {query.status === "idle" && "Ready to explore"}
+                          </div>
+
+                          {query.status === "complete" && query.evidence.length > 0 && (
+                            <>
+                              <div className="evidence-grid">
+                                {query.evidence
+                                  .filter((item) => !item.rejected)
+                                  .slice(0, query.showAll ? 8 : 2)
+                                  .map((item) => (
+                                    <article className="evidence-card" key={item.id}>
+                                      <div className="image-wrap">
+                                        {item.imageUrl ? <img src={item.imageUrl} alt={item.project} /> : <div className="image-placeholder" />}
+                                        <span>{item.year || "Precedent"}</span>
+                                      </div>
+                                      <div className="evidence-copy">
+                                        <span className="evidence-project">{item.project}</span>
+                                        <strong>{item.strategy}</strong>
+                                        <p>{item.intention}</p>
+                                      </div>
+                                      <div className="evidence-actions">
+                                        <button className={item.saved ? "saved" : ""} onClick={() => toggleEvidence(query.id, item.id, "saved")}>
+                                          {item.saved ? "♥ Saved" : "♡ Save"}
+                                        </button>
+                                        <button onClick={() => toggleEvidence(query.id, item.id, "rejected")}>Not relevant</button>
+                                        <a href={item.sourceUrl} target="_blank" rel="noreferrer">Source ↗</a>
+                                      </div>
+                                    </article>
+                                  ))}
+                              </div>
+                              {query.evidence.length > 2 && (
+                                <button className="text-button view-all" onClick={() => patchQuery(query.id, (item) => ({ ...item, showAll: !item.showAll }))}>
+                                  {query.showAll ? "Show less" : `View all ${query.evidence.length} precedents`}
+                                </button>
+                              )}
+                            </>
+                          )}
+                        </div>
+                        <div className="row-actions">
+                          <button className="primary-action" onClick={() => runQuery(topic.id, query.id)}>Run</button>
+                          <button onClick={() => editQuery(query.id)}>Edit</button>
+                          <button onClick={() => archiveQuery(query.id)}>Archive</button>
+                        </div>
+                      </div>
+                    ))}
+
+                    {topicProposals.map((proposal, index) => (
+                      <div className="proposal-card" key={proposal.id} ref={index === 0 ? proposalRef : undefined}>
+                        <span className="proposal-mark">✦</span>
+                        <div>
+                          <span className="proposal-label">Suggested {proposal.source === "evidence" ? "from evidence" : "from conversation"}</span>
+                          <p>{proposal.title}</p>
+                          <div className="proposal-actions">
+                            <button className="accept" onClick={() => acceptProposal(proposal)}>Add</button>
+                            <button onClick={() => editProposal(proposal)}>Edit</button>
+                            <button onClick={() => setProposals((items) => items.filter((item) => item.id !== proposal.id))}>Ignore</button>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                    <button className="add-query" onClick={() => addQuery(topic.id)}>+ Add query</button>
+                  </div>
+                )}
+              </article>
+            );
+          })}
+
+          {proposals.filter((proposal) => proposal.kind === "topic").map((proposal) => (
+            <article className="topic proposed-topic" key={proposal.id} ref={proposalRef}>
+              <div className="topic-heading">
+                <span className="proposal-mark">✦</span>
+                <span>{proposal.title}</span>
+                <span className="suggested-badge">Suggested</span>
+                <div className="inline-proposal-actions">
+                  <button onClick={() => acceptProposal(proposal)}>Add</button>
+                  <button onClick={() => editProposal(proposal)}>Edit</button>
+                  <button onClick={() => setProposals((items) => items.filter((item) => item.id !== proposal.id))}>Ignore</button>
+                </div>
+              </div>
+            </article>
+          ))}
+        </div>
+
+        <button className="add-topic" onClick={() => addTopic()}>+ Add topic</button>
+        {archivedTopics.length > 0 && <div className="archive-note">{archivedTopics.length} archived topic{archivedTopics.length > 1 ? "s" : ""}</div>}
+      </section>
+
+      <aside className="chat-panel" aria-label="AI chat">
+        <header className="chat-header">
+          <div className="ai-orb">A</div>
+          <div>
+            <h2>Design partner</h2>
+            <span>Grounded in your workspace</span>
+          </div>
+          <button className="icon-button" aria-label="Chat options">•••</button>
+        </header>
+
+        <div className="chat-thread">
+          {messages.map((item) => (
+            <div className={`message ${item.role === "user" ? "user-message" : "ai-message"}`} key={item.id}>
+              {item.role === "assistant" && <span className="message-author">AI</span>}
+              {item.text}
+            </div>
+          ))}
+          {proposals.length > 0 && (
+            <div className="chat-proposal">
+              <span>{proposals.length} pending suggestion{proposals.length > 1 ? "s" : ""}</span>
+              <strong>{proposals[0].title}</strong>
+              <button onClick={() => proposalRef.current?.scrollIntoView({ behavior: "smooth", block: "center" })}>Review in workspace ↗</button>
+            </div>
+          )}
+        </div>
+
+        <form className="composer" onSubmit={submitChat}>
+          <textarea value={message} onChange={(event) => setMessage(event.target.value)} placeholder="Discuss an intention or change the plan…" aria-label="Message AI" />
+          <div className="composer-footer">
+            <button type="button" className="attach-button" aria-label="Attach brief">＋</button>
+            <button type="submit" className="send-button" disabled={!message.trim()}>Send ↗</button>
+          </div>
+        </form>
+      </aside>
+
+      {modal && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setModal(null);
+        }}>
+          <section className="modal-card" role="dialog" aria-modal="true" aria-label={modal === "brief" ? "Project brief" : "Exploration summary"}>
+            <button className="modal-close" onClick={() => setModal(null)} aria-label="Close">×</button>
+            {modal === "brief" ? (
+              <>
+                <span className="section-label">Project brief</span>
+                <h2>Community Cultural Centre</h2>
+                <p>Develop an inclusive community cultural centre on a flood-prone urban site. The proposal should maintain a publicly accessible ground plane, organise service access without fragmenting civic activity, and use passive climatic strategies to support shaded, naturally ventilated transitional spaces.</p>
+                <div className="brief-tags"><span>Public realm</span><span>Flood resilience</span><span>Passive climate</span></div>
+              </>
+            ) : (
+              <>
+                <span className="section-label">Design exploration summary</span>
+                <h2>Current directions</h2>
+                {savedEvidence.length ? savedEvidence.map((item) => (
+                  <div className="summary-item" key={`${item.id}-${item.topic}`}>
+                    <span>{item.topic}</span>
+                    <strong>{item.strategy}</strong>
+                    <p>{item.intention}</p>
+                    <a href={item.sourceUrl} target="_blank" rel="noreferrer">{item.project} ↗</a>
+                  </div>
+                )) : <p className="empty-summary">Save precedents in the workspace to assemble a source-grounded exploration summary.</p>}
+              </>
+            )}
+          </section>
+        </div>
+      )}
+    </main>
+  );
+}
