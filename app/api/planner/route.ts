@@ -1,8 +1,21 @@
 import { NextRequest, NextResponse } from "next/server";
 
 type PlannerBody = {
+  mode?: "chat" | "evidence";
   message?: string;
   topics?: Array<{ id: string; name: string; queries: string[] }>;
+  currentTopic?: { id: string; name: string };
+  currentQuery?: { id: string; text: string };
+  savedEvidence?: Array<{
+    id: string;
+    project: string;
+    strategy: string;
+    intention: string;
+    quote: string;
+  }>;
+  existingQueries?: string[];
+  existingProposals?: string[];
+  dismissedSuggestions?: string[];
 };
 
 const localPlan = (message: string, topics: PlannerBody["topics"]) => {
@@ -34,6 +47,8 @@ const localPlan = (message: string, topics: PlannerBody["topics"]) => {
 
 export async function POST(request: NextRequest) {
   const body = (await request.json()) as PlannerBody;
+  if (body.mode === "evidence") return planFromEvidence(body);
+
   const message = body.message?.trim() ?? "";
   if (!message) return NextResponse.json({ error: "Message is required" }, { status: 400 });
 
@@ -83,5 +98,96 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ mode: "deepseek", ...parsed });
   } catch {
     return NextResponse.json({ mode: "local", ...localPlan(message, body.topics) });
+  }
+}
+
+const noEvidenceChange = () => NextResponse.json({ mode: "local", action: "no_change", proposal: null });
+
+async function planFromEvidence(body: PlannerBody) {
+  const evidence = (body.savedEvidence ?? []).filter((item) =>
+    item.id && item.project && item.strategy && item.intention && item.quote,
+  );
+  if (!body.currentTopic?.id || !body.currentQuery?.id || evidence.length === 0) return noEvidenceChange();
+
+  const apiKey = process.env.DEEPSEEK_API_KEY;
+  if (!apiKey) return noEvidenceChange();
+
+  try {
+    const response = await fetch("https://api.deepseek.com/chat/completions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: process.env.DEEPSEEK_MODEL ?? "deepseek-chat",
+        temperature: 0.15,
+        max_tokens: 520,
+        response_format: { type: "json_object" },
+        messages: [
+          {
+            role: "system",
+            content: [
+              "You are the evidence planner for an architectural precedent exploration workspace.",
+              "The architect has explicitly saved one or more source-grounded precedents.",
+              "Decide whether those saved records reveal exactly one useful and novel next inquiry.",
+              "Suggest nothing when the evidence only restates the current inquiry, is weak or contradictory, duplicates an existing or dismissed inquiry, or does not establish a clear transferable design intention.",
+              "Use only the supplied strategy, intention, and source quote. Never invent a precedent or unsupported goal.",
+              "Return JSON only: {action:'no_change'|'suggest_query', proposal:null|{title:string,basedOnEvidenceIds:string[],reason:string}}.",
+              "The title must be a concise, open architectural precedent question. Cite only supplied evidence IDs.",
+            ].join(" "),
+          },
+          {
+            role: "user",
+            content: JSON.stringify({
+              topic: body.currentTopic,
+              currentQuery: body.currentQuery,
+              savedEvidence: evidence,
+              existingQueries: body.existingQueries ?? [],
+              existingProposals: body.existingProposals ?? [],
+              dismissedSuggestions: body.dismissedSuggestions ?? [],
+            }),
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(25_000),
+    });
+
+    if (!response.ok) throw new Error(`DeepSeek returned ${response.status}`);
+    const payload = await response.json();
+    const content = payload.choices?.[0]?.message?.content;
+    const parsed = JSON.parse(content);
+    if (parsed.action !== "suggest_query" || !parsed.proposal?.title) {
+      return NextResponse.json({ mode: "deepseek", action: "no_change", proposal: null });
+    }
+
+    const validIds = new Set(evidence.map((item) => item.id));
+    const basedOnEvidenceIds = Array.isArray(parsed.proposal.basedOnEvidenceIds)
+      ? parsed.proposal.basedOnEvidenceIds.filter((id: unknown): id is string => typeof id === "string" && validIds.has(id))
+      : [];
+    const title = String(parsed.proposal.title).trim().slice(0, 220);
+    const normalizedExisting = [
+      ...(body.existingQueries ?? []),
+      ...(body.existingProposals ?? []),
+      ...(body.dismissedSuggestions ?? []),
+    ].map((item) => item.trim().toLowerCase());
+    if (!title || basedOnEvidenceIds.length === 0 || normalizedExisting.includes(title.toLowerCase())) {
+      return NextResponse.json({ mode: "deepseek", action: "no_change", proposal: null });
+    }
+
+    return NextResponse.json({
+      mode: "deepseek",
+      action: "suggest_query",
+      proposal: {
+        kind: "query",
+        title,
+        topicId: body.currentTopic.id,
+        queryId: body.currentQuery.id,
+        basedOnEvidenceIds,
+        reason: String(parsed.proposal.reason ?? "").trim().slice(0, 360),
+      },
+    });
+  } catch {
+    return noEvidenceChange();
   }
 }

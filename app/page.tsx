@@ -45,6 +45,8 @@ type Proposal = {
   kind: "query" | "topic";
   title: string;
   topicId?: string;
+  queryId?: string;
+  reason?: string;
   source: "chat" | "evidence";
 };
 
@@ -98,17 +100,9 @@ const initialMessages: ChatMessage[] = [
   {
     id: "message-ai-1",
     role: "assistant",
-    text: "I would keep Public Ground Floor as the main topic and treat flooding as a condition. The first precedent search also suggests exploring how sheltered public ground can remain ventilated.",
+    text: "I would keep Public Ground Floor as the main topic and treat flooding as a condition. You can edit the inquiries in the workspace before running them.",
   },
 ];
-
-const initialProposal: Proposal = {
-  id: "proposal-ventilation",
-  kind: "query",
-  title: "How can sheltered public ground maintain natural ventilation?",
-  topicId: "topic-public-ground",
-  source: "evidence",
-};
 
 const stopWords = new Set([
   "a", "an", "and", "are", "as", "at", "be", "by", "can", "for", "from",
@@ -293,13 +287,17 @@ export default function Home() {
   const [corpus, setCorpus] = useState<CorpusItem[]>([]);
   const [topics, setTopics] = useState<Topic[]>(initialTopics);
   const [archivedTopics, setArchivedTopics] = useState<Topic[]>([]);
-  const [proposals, setProposals] = useState<Proposal[]>([initialProposal]);
+  const [proposals, setProposals] = useState<Proposal[]>([]);
+  const [dismissedSuggestions, setDismissedSuggestions] = useState<string[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>(initialMessages);
   const [message, setMessage] = useState("");
   const [modal, setModal] = useState<"brief" | "summary" | null>(null);
+  const [openTopicMenu, setOpenTopicMenu] = useState<string | null>(null);
   const [corpusStatus, setCorpusStatus] = useState("Loading corpus…");
   const [stateReady, setStateReady] = useState(false);
   const proposalRef = useRef<HTMLDivElement>(null);
+  const evidencePlannerTimers = useRef<Map<string, number>>(new Map());
+  const evidencePlannerVersions = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
     fetch("/data/corpus.json")
@@ -313,12 +311,13 @@ export default function Home() {
 
   useEffect(() => {
     try {
-      const stored = window.localStorage.getItem("precedent-studio-state-v1");
+      const stored = window.localStorage.getItem("precedent-studio-state-v2");
       if (stored) {
         const state = JSON.parse(stored);
         if (Array.isArray(state.topics)) setTopics(state.topics);
         if (Array.isArray(state.archivedTopics)) setArchivedTopics(state.archivedTopics);
         if (Array.isArray(state.proposals)) setProposals(state.proposals);
+        if (Array.isArray(state.dismissedSuggestions)) setDismissedSuggestions(state.dismissedSuggestions);
         if (Array.isArray(state.messages)) setMessages(state.messages);
       }
     } finally {
@@ -328,13 +327,23 @@ export default function Home() {
 
   useEffect(() => {
     if (!stateReady) return;
-    window.localStorage.setItem("precedent-studio-state-v1", JSON.stringify({
+    window.localStorage.setItem("precedent-studio-state-v2", JSON.stringify({
       topics,
       archivedTopics,
       proposals,
+      dismissedSuggestions,
       messages,
     }));
-  }, [archivedTopics, messages, proposals, stateReady, topics]);
+  }, [archivedTopics, dismissedSuggestions, messages, proposals, stateReady, topics]);
+
+  useEffect(() => {
+    const activeTopicIds = new Set(topics.map((topic) => topic.id));
+    const activeQueryIds = new Set(topics.flatMap((topic) => topic.queries.map((query) => query.id)));
+    setProposals((items) => items.filter((proposal) =>
+      (!proposal.topicId || activeTopicIds.has(proposal.topicId))
+      && (!proposal.queryId || activeQueryIds.has(proposal.queryId)),
+    ));
+  }, [topics]);
 
   const savedEvidence = useMemo(
     () =>
@@ -365,6 +374,8 @@ export default function Home() {
     const query = topic?.queries.find((item) => item.id === queryId);
     if (!query || query.status === "running") return;
 
+    setProposals((items) => items.filter((proposal) => proposal.queryId !== queryId));
+    evidencePlannerVersions.current.set(queryId, (evidencePlannerVersions.current.get(queryId) ?? 0) + 1);
     patchQuery(queryId, (item) => ({ ...item, status: "running" }));
     window.setTimeout(() => {
       const results = corpus.length ? searchCorpus(corpus, query.text) : [];
@@ -373,35 +384,6 @@ export default function Home() {
         status: "complete",
         evidence: results,
       }));
-
-      const leadingIntention = results[0]?.intention;
-      if (leadingIntention) {
-        const suggestion: Proposal = {
-          id: makeId("proposal"),
-          kind: "query",
-          title: `What other architectural means could support “${leadingIntention}”?`,
-          topicId,
-          source: "evidence",
-        };
-        setProposals((items) => [suggestion, ...items.filter((item) => item.topicId !== topicId)].slice(0, 4));
-        setMessages((items) => [
-          ...items,
-          {
-            id: makeId("message"),
-            role: "assistant",
-            text: `The search returned ${results.length} diverse precedents. I surfaced one source-supported intention as a possible next exploration axis; it is waiting for your confirmation in the workspace.`,
-          },
-        ]);
-      } else {
-        setMessages((items) => [
-          ...items,
-          {
-            id: makeId("message"),
-            role: "assistant",
-            text: "I could not find a source-grounded proposition that directly matches this wording. Try editing the query with a more specific architectural move, intention, or spatial condition.",
-          },
-        ]);
-      }
     }, 720);
   };
 
@@ -411,15 +393,82 @@ export default function Home() {
     ));
   };
 
-  const toggleEvidence = (queryId: string, evidenceId: string, action: "saved" | "rejected") => {
-    patchQuery(queryId, (query) => ({
-      ...query,
-      evidence: query.evidence.map((item) =>
-        item.id === evidenceId
-          ? { ...item, [action]: !item[action], ...(action === "saved" ? { rejected: false } : { saved: false }) }
-          : item,
-      ),
-    }));
+  const requestEvidenceSuggestion = (
+    topic: Topic,
+    query: ExploreQuery,
+    evidence: Evidence[],
+    version: number,
+  ) => {
+    const existingTimer = evidencePlannerTimers.current.get(query.id);
+    if (existingTimer) window.clearTimeout(existingTimer);
+    const timer = window.setTimeout(async () => {
+      evidencePlannerTimers.current.delete(query.id);
+      try {
+        const response = await fetch("/api/planner", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: "evidence",
+            currentTopic: { id: topic.id, name: topic.name },
+            currentQuery: { id: query.id, text: query.text },
+            savedEvidence: evidence.map((item) => ({
+              id: item.id,
+              project: item.project,
+              strategy: item.strategy,
+              intention: item.intention,
+              quote: item.quote,
+            })),
+            existingQueries: topics.flatMap((item) => item.queries.map((entry) => entry.text)),
+            existingProposals: proposals.map((item) => item.title),
+            dismissedSuggestions,
+          }),
+        });
+        const plan = await response.json();
+        if (evidencePlannerVersions.current.get(query.id) !== version) return;
+        if (plan.action !== "suggest_query" || !plan.proposal?.title) return;
+        const suggestion: Proposal = {
+          id: makeId("proposal"),
+          kind: "query",
+          title: plan.proposal.title,
+          topicId: topic.id,
+          queryId: query.id,
+          reason: plan.proposal.reason,
+          source: "evidence",
+        };
+        setProposals((items) => {
+          const duplicate = items.some((item) => item.title.trim().toLowerCase() === suggestion.title.trim().toLowerCase());
+          if (duplicate) return items;
+          return [suggestion, ...items.filter((item) => item.queryId !== query.id)].slice(0, 5);
+        });
+      } catch {
+        // Saving remains successful even when the optional planner is unavailable.
+      }
+    }, 1100);
+    evidencePlannerTimers.current.set(query.id, timer);
+  };
+
+  const toggleEvidence = (topicId: string, queryId: string, evidenceId: string, action: "saved" | "rejected") => {
+    const topic = topics.find((item) => item.id === topicId);
+    const query = topic?.queries.find((item) => item.id === queryId);
+    if (!topic || !query) return;
+    const evidence = query.evidence.map((item) =>
+      item.id === evidenceId
+        ? { ...item, [action]: !item[action], ...(action === "saved" ? { rejected: false } : { saved: false }) }
+        : item,
+    );
+    patchQuery(queryId, (item) => ({ ...item, evidence }));
+    const version = (evidencePlannerVersions.current.get(queryId) ?? 0) + 1;
+    evidencePlannerVersions.current.set(queryId, version);
+
+    const selected = evidence.filter((item) => item.saved && !item.rejected);
+    if (selected.length > 0 && action === "saved" && evidence.find((item) => item.id === evidenceId)?.saved) {
+      requestEvidenceSuggestion(topic, { ...query, evidence }, selected, version);
+    } else if (selected.length === 0) {
+      const timer = evidencePlannerTimers.current.get(queryId);
+      if (timer) window.clearTimeout(timer);
+      evidencePlannerTimers.current.delete(queryId);
+      setProposals((items) => items.filter((proposal) => proposal.queryId !== queryId));
+    }
   };
 
   const addTopic = (name?: string) => {
@@ -462,18 +511,39 @@ export default function Home() {
   };
 
   const archiveQuery = (queryId: string) => {
+    evidencePlannerVersions.current.set(queryId, (evidencePlannerVersions.current.get(queryId) ?? 0) + 1);
     setTopics((items) => items.map((topic) => ({
       ...topic,
       queries: topic.queries.filter((query) => query.id !== queryId),
     })));
+    setProposals((items) => items.filter((proposal) => proposal.queryId !== queryId));
+  };
+
+  const renameTopic = (topicId: string) => {
+    const topic = topics.find((item) => item.id === topicId);
+    if (!topic) return;
+    const name = window.prompt("Rename topic", topic.name);
+    if (!name?.trim()) return;
+    setTopics((items) => items.map((item) => item.id === topicId ? { ...item, name: name.trim() } : item));
+    setOpenTopicMenu(null);
   };
 
   const archiveTopic = (topicId: string, skipConfirm = false) => {
     const topic = topics.find((item) => item.id === topicId);
     if (!topic) return;
     if (!skipConfirm && topic.queries.length && !window.confirm(`Archive “${topic.name}” and its exploration history?`)) return;
+    topic.queries.forEach((query) => {
+      evidencePlannerVersions.current.set(query.id, (evidencePlannerVersions.current.get(query.id) ?? 0) + 1);
+    });
     setArchivedTopics((items) => [...items, topic]);
     setTopics((items) => items.filter((item) => item.id !== topicId));
+    setProposals((items) => items.filter((proposal) => proposal.topicId !== topicId));
+    setOpenTopicMenu(null);
+  };
+
+  const dismissProposal = (proposal: Proposal) => {
+    setDismissedSuggestions((items) => [...new Set([...items, proposal.title])].slice(-24));
+    setProposals((items) => items.filter((item) => item.id !== proposal.id));
   };
 
   const acceptProposal = (proposal: Proposal) => {
@@ -613,7 +683,19 @@ export default function Home() {
                     <span>{topic.name}</span>
                     <span className="topic-count">{topic.queries.length} {topic.queries.length === 1 ? "query" : "queries"}</span>
                   </button>
-                  <button className="topic-menu" onClick={() => archiveTopic(topic.id)} aria-label={`Archive ${topic.name}`}>•••</button>
+                  <button
+                    className="topic-menu"
+                    onClick={() => setOpenTopicMenu((current) => current === topic.id ? null : topic.id)}
+                    aria-label={`Actions for ${topic.name}`}
+                    aria-expanded={openTopicMenu === topic.id}
+                  >•••</button>
+                  {openTopicMenu === topic.id && (
+                    <div className="topic-action-menu">
+                      <button onClick={() => renameTopic(topic.id)}>Rename</button>
+                      <button onClick={() => { addQuery(topic.id); setOpenTopicMenu(null); }}>Add query</button>
+                      <button className="archive-action" onClick={() => archiveTopic(topic.id)}>Archive</button>
+                    </div>
+                  )}
                 </div>
 
                 {topic.expanded && (
@@ -647,10 +729,10 @@ export default function Home() {
                                         <p>{item.intention}</p>
                                       </div>
                                       <div className="evidence-actions">
-                                        <button className={item.saved ? "saved" : ""} onClick={() => toggleEvidence(query.id, item.id, "saved")}>
+                                        <button className={item.saved ? "saved" : ""} onClick={() => toggleEvidence(topic.id, query.id, item.id, "saved")}>
                                           {item.saved ? "♥ Saved" : "♡ Save"}
                                         </button>
-                                        <button onClick={() => toggleEvidence(query.id, item.id, "rejected")}>Not relevant</button>
+                                        <button onClick={() => toggleEvidence(topic.id, query.id, item.id, "rejected")}>Not relevant</button>
                                         <a href={item.sourceUrl} target="_blank" rel="noreferrer">Source ↗</a>
                                       </div>
                                     </article>
@@ -683,12 +765,13 @@ export default function Home() {
                       <div className="proposal-card" key={proposal.id} ref={index === 0 ? proposalRef : undefined}>
                         <span className="proposal-mark">✦</span>
                         <div>
-                          <span className="proposal-label">Suggested {proposal.source === "evidence" ? "from evidence" : "from conversation"}</span>
+                          <span className="proposal-label">Suggested {proposal.source === "evidence" ? "from saved evidence" : "from conversation"}</span>
                           <p>{proposal.title}</p>
+                          {proposal.reason && <span className="proposal-reason">{proposal.reason}</span>}
                           <div className="proposal-actions">
                             <button className="accept" onClick={() => acceptProposal(proposal)}>Add</button>
                             <button onClick={() => editProposal(proposal)}>Edit</button>
-                            <button onClick={() => setProposals((items) => items.filter((item) => item.id !== proposal.id))}>Ignore</button>
+                            <button onClick={() => dismissProposal(proposal)}>Ignore</button>
                           </div>
                         </div>
                       </div>
@@ -709,7 +792,7 @@ export default function Home() {
                 <div className="inline-proposal-actions">
                   <button onClick={() => acceptProposal(proposal)}>Add</button>
                   <button onClick={() => editProposal(proposal)}>Edit</button>
-                  <button onClick={() => setProposals((items) => items.filter((item) => item.id !== proposal.id))}>Ignore</button>
+                  <button onClick={() => dismissProposal(proposal)}>Ignore</button>
                 </div>
               </div>
             </article>
@@ -738,11 +821,9 @@ export default function Home() {
             </div>
           ))}
           {proposals.length > 0 && (
-            <div className="chat-proposal">
-              <span>{proposals.length} pending suggestion{proposals.length > 1 ? "s" : ""}</span>
-              <strong>{proposals[0].title}</strong>
-              <button onClick={() => proposalRef.current?.scrollIntoView({ behavior: "smooth", block: "center" })}>Review in workspace ↗</button>
-            </div>
+            <button className="chat-proposal-count" onClick={() => proposalRef.current?.scrollIntoView({ behavior: "smooth", block: "center" })}>
+              <span>{proposals.length}</span> new suggestion{proposals.length > 1 ? "s" : ""} in workspace ↗
+            </button>
           )}
         </div>
 
