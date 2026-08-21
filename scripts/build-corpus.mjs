@@ -27,6 +27,19 @@ const imageRecordsPath = path.join(
   "wikipedia_precedent_images_200_v1",
   "download_records.jsonl",
 );
+const allImageRecordsPath = path.join(
+  llmRoot,
+  "data",
+  "raw",
+  "wikipedia_precedent_all_images_200_v1",
+  "download_records.jsonl",
+);
+const projectTextRoot = path.join(
+  llmRoot,
+  "data",
+  "raw",
+  "wikipedia_precedent_text_1900plus_v1",
+);
 
 const readJsonl = async (filePath) =>
   (await readFile(filePath, "utf8"))
@@ -34,14 +47,31 @@ const readJsonl = async (filePath) =>
     .filter(Boolean)
     .map((line) => JSON.parse(line));
 
-const [propositions, projects, imageRecords] = await Promise.all([
+const [propositions, projects, imageRecords, allImageRecords] = await Promise.all([
   readJsonl(propositionsPath),
   readJsonl(projectsPath),
   readJsonl(imageRecordsPath),
+  readJsonl(allImageRecordsPath),
 ]);
 
 const projectById = new Map(projects.map((item) => [item.project_id, item]));
 const imageById = new Map(imageRecords.map((item) => [item.project_id, item]));
+const imagesByProject = new Map();
+for (const item of allImageRecords) {
+  if (item.status !== "SUCCESS") continue;
+  const list = imagesByProject.get(item.project_id) ?? [];
+  const url = item.download_url ?? item.original_url ?? "";
+  if (url && !list.some((entry) => entry.url === url)) {
+    list.push({
+      url,
+      descriptionUrl: item.description_url ?? "",
+      description: item.description ?? "",
+      license: item.license ?? "",
+      artist: item.artist ?? "",
+    });
+  }
+  imagesByProject.set(item.project_id, list);
+}
 
 const corpus = propositions.map((item) => {
   const project = projectById.get(item.project_id) ?? {};
@@ -69,10 +99,35 @@ const corpus = propositions.map((item) => {
 
 const outputDir = path.join(siteRoot, "public", "data");
 await mkdir(outputDir, { recursive: true });
+const projectDetailDir = path.join(outputDir, "projects");
+await mkdir(projectDetailDir, { recursive: true });
+
+await Promise.all(projects.map(async (project) => {
+  let fullText = "";
+  try {
+    fullText = await readFile(
+      path.join(projectTextRoot, project.project_id, "description.txt"),
+      "utf8",
+    );
+  } catch {
+    // A project without downloaded prose can still expose its structured proposition.
+  }
+  await writeFile(
+    path.join(projectDetailDir, `${project.project_id}.json`),
+    `${JSON.stringify({
+      projectId: project.project_id,
+      project: project.project_name,
+      fullText,
+      images: (imagesByProject.get(project.project_id) ?? []).slice(0, 24),
+    })}\n`,
+    "utf8",
+  );
+}));
+
 await writeFile(
   path.join(outputDir, "corpus.json"),
   `${JSON.stringify({ generatedAt: new Date().toISOString(), count: corpus.length, corpus })}\n`,
   "utf8",
 );
 
-console.log(`Wrote ${corpus.length} propositions from ${projects.length} projects.`);
+console.log(`Wrote ${corpus.length} propositions and ${projects.length} project detail files.`);

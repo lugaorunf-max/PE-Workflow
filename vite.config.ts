@@ -14,6 +14,13 @@ const isCodexSeatbeltSandbox = process.env.CODEX_SANDBOX === "seatbelt";
 const localBindingConfig = {
   main: "./worker/index.ts",
   compatibility_flags: ["nodejs_compat"],
+  // Forward server-only environment variables into the local Cloudflare
+  // worker. Values are read at runtime and are never committed or exposed to
+  // the browser bundle.
+  vars: {
+    DEEPSEEK_API_KEY: process.env.DEEPSEEK_API_KEY ?? "",
+    DEEPSEEK_MODEL: process.env.DEEPSEEK_MODEL ?? "deepseek-chat",
+  },
   d1_databases: d1
     ? [
         {
