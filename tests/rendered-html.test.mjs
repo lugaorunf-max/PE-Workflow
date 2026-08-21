@@ -21,9 +21,9 @@ test("server-renders the precedent exploration workspace", async () => {
 
   const html = await response.text();
   assert.match(html, /<title>Precedent Studio<\/title>/i);
-  assert.match(html, /Exploration workspace/);
-  assert.match(html, /Public Ground Floor/);
-  assert.match(html, /Design partner/);
+  assert.match(html, /开始新的先例探索/);
+  assert.match(html, /从真实项目开始/);
+  assert.match(html, /设计伙伴/);
   assert.doesNotMatch(html, /Your site is taking shape|codex-preview/i);
 });
 

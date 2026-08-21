@@ -21,12 +21,18 @@ type CorpusItem = {
   imageArtist: string;
 };
 
-type Evidence = CorpusItem & { saved?: boolean; rejected?: boolean };
+type Evidence = CorpusItem & {
+  saved?: boolean;
+  rejected?: boolean;
+  strategyZh?: string;
+  intentionZh?: string;
+};
 type QueryStatus = "idle" | "running" | "complete";
 
 type ExploreQuery = {
   id: string;
   text: string;
+  retrievalTextEn?: string;
   status: QueryStatus;
   evidence: Evidence[];
   showAll?: boolean;
@@ -48,6 +54,7 @@ type Proposal = {
   queryId?: string;
   reason?: string;
   source: "chat" | "evidence";
+  relation?: "refinement" | "new_direction";
 };
 
 type ChatMessage = {
@@ -56,56 +63,10 @@ type ChatMessage = {
   text: string;
 };
 
-const initialTopics: Topic[] = [
-  {
-    id: "topic-public-ground",
-    name: "Public Ground Floor",
-    expanded: true,
-    queries: [
-      {
-        id: "query-elevated-public",
-        text: "How can elevated programmes preserve public activity below?",
-        status: "idle",
-        evidence: [],
-      },
-      {
-        id: "query-circulation",
-        text: "How can public and service circulation coexist at ground level?",
-        status: "idle",
-        evidence: [],
-      },
-    ],
-  },
-  {
-    id: "topic-climate",
-    name: "Climate Response",
-    expanded: false,
-    queries: [
-      {
-        id: "query-climate-edge",
-        text: "How can shaded building edges remain naturally ventilated?",
-        status: "idle",
-        evidence: [],
-      },
-    ],
-  },
-];
+type ProjectState = { title: string; brief: string; summary: string };
+type Decision = { id: string; type: string; detail: string; createdAt: number };
 
-const initialMessages: ChatMessage[] = [
-  {
-    id: "message-user-1",
-    role: "user",
-    text: "I want the ground floor to remain open to the community, but the site also has seasonal flooding.",
-  },
-  {
-    id: "message-ai-1",
-    role: "assistant",
-    text: "I would keep Public Ground Floor as the main topic and treat flooding as a condition. You can edit the inquiries in the workspace before running them.",
-  },
-];
-
-const PROJECT_BRIEF = "Develop an inclusive community cultural centre on a flood-prone urban site. The proposal should maintain a publicly accessible ground plane, organise service access without fragmenting civic activity, and use passive climatic strategies to support shaded, naturally ventilated transitional spaces.";
-const STORAGE_KEY = "precedent-studio-state-v3";
+const STORAGE_KEY = "precedent-studio-state-v4";
 
 const stopWords = new Set([
   "a", "an", "and", "are", "as", "at", "be", "by", "can", "for", "from",
@@ -288,18 +249,23 @@ const makeId = (prefix: string) =>
 
 export default function Home() {
   const [corpus, setCorpus] = useState<CorpusItem[]>([]);
-  const [topics, setTopics] = useState<Topic[]>(initialTopics);
+  const [project, setProject] = useState<ProjectState | null>(null);
+  const [topics, setTopics] = useState<Topic[]>([]);
   const [archivedTopics, setArchivedTopics] = useState<Topic[]>([]);
   const [proposals, setProposals] = useState<Proposal[]>([]);
   const [dismissedSuggestions, setDismissedSuggestions] = useState<string[]>([]);
-  const [messages, setMessages] = useState<ChatMessage[]>(initialMessages);
+  const [decisions, setDecisions] = useState<Decision[]>([]);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [message, setMessage] = useState("");
   const [modal, setModal] = useState<"brief" | "summary" | null>(null);
   const [openTopicMenu, setOpenTopicMenu] = useState<string | null>(null);
-  const [corpusStatus, setCorpusStatus] = useState("Loading corpus…");
+  const [corpusStatus, setCorpusStatus] = useState("正在载入案例库…");
   const [stateReady, setStateReady] = useState(false);
+  const [initialising, setInitialising] = useState(false);
+  const [draftTitle, setDraftTitle] = useState("");
+  const [draftBrief, setDraftBrief] = useState("");
+  const [draftInstruction, setDraftInstruction] = useState("");
   const proposalRef = useRef<HTMLDivElement>(null);
-  const evidencePlannerTimers = useRef<Map<string, number>>(new Map());
   const evidencePlannerVersions = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
@@ -307,24 +273,22 @@ export default function Home() {
       .then((response) => response.json())
       .then((payload) => {
         setCorpus(payload.corpus ?? []);
-        setCorpusStatus(`${payload.count ?? 0} source-grounded propositions`);
+        setCorpusStatus(`${payload.count ?? 0} 条来源可追溯命题`);
       })
-      .catch(() => setCorpusStatus("Demo corpus unavailable"));
+      .catch(() => setCorpusStatus("案例库暂不可用"));
   }, []);
 
   useEffect(() => {
     try {
-      const currentStored = window.localStorage.getItem(STORAGE_KEY);
-      const legacyStored = window.localStorage.getItem("precedent-studio-state-v2");
-      const stored = currentStored ?? legacyStored;
+      const stored = window.localStorage.getItem(STORAGE_KEY);
       if (stored) {
         const state = JSON.parse(stored);
+        if (state.project?.brief) setProject(state.project);
         if (Array.isArray(state.topics)) setTopics(state.topics);
         if (Array.isArray(state.archivedTopics)) setArchivedTopics(state.archivedTopics);
-        // Version 2 generated a proposal for almost every chat turn. Preserve
-        // legitimate workspace history while dropping those stale suggestions.
-        if (currentStored && Array.isArray(state.proposals)) setProposals(state.proposals);
+        if (Array.isArray(state.proposals)) setProposals(state.proposals);
         if (Array.isArray(state.dismissedSuggestions)) setDismissedSuggestions(state.dismissedSuggestions);
+        if (Array.isArray(state.decisions)) setDecisions(state.decisions);
         if (Array.isArray(state.messages)) setMessages(state.messages);
       }
     } finally {
@@ -336,12 +300,14 @@ export default function Home() {
     if (!stateReady) return;
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify({
       topics,
+      project,
       archivedTopics,
       proposals,
       dismissedSuggestions,
+      decisions,
       messages,
     }));
-  }, [archivedTopics, dismissedSuggestions, messages, proposals, stateReady, topics]);
+  }, [archivedTopics, decisions, dismissedSuggestions, messages, project, proposals, stateReady, topics]);
 
   useEffect(() => {
     const activeTopicIds = new Set(topics.map((topic) => topic.id));
@@ -362,6 +328,17 @@ export default function Home() {
     [topics],
   );
 
+  const rejectedEvidence = useMemo(
+    () => topics.flatMap((topic) => topic.queries.flatMap((query) =>
+      query.evidence.filter((item) => item.rejected).map((item) => ({ ...item, topic: topic.name })),
+    )),
+    [topics],
+  );
+
+  const recordDecision = (type: string, detail: string) => {
+    setDecisions((items) => [...items, { id: makeId("decision"), type, detail, createdAt: Date.now() }].slice(-40));
+  };
+
   const patchQuery = (
     queryId: string,
     patcher: (query: ExploreQuery) => ExploreQuery,
@@ -376,22 +353,59 @@ export default function Home() {
     );
   };
 
-  const runQuery = (topicId: string, queryId: string) => {
+  const translateEvidence = async (evidence: Evidence[]) => {
+    try {
+      const response = await fetch("/api/language", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "evidence_to_zh",
+          evidence: evidence.map((item) => ({ id: item.id, strategy: item.strategy, intention: item.intention })),
+        }),
+      });
+      const payload = await response.json();
+      const translations = new Map<string, { strategyZh?: string; intentionZh?: string }>(
+        (payload.translations ?? []).map((item: { id: string; strategyZh?: string; intentionZh?: string }) => [item.id, item]),
+      );
+      return evidence.map((item) => ({ ...item, ...translations.get(item.id) }));
+    } catch {
+      return evidence;
+    }
+  };
+
+  const runQuery = async (topicId: string, queryId: string) => {
     const topic = topics.find((item) => item.id === topicId);
     const query = topic?.queries.find((item) => item.id === queryId);
-    if (!query || query.status === "running") return;
+    if (!topic || !query || query.status === "running") return;
 
     setProposals((items) => items.filter((proposal) => proposal.queryId !== queryId));
     evidencePlannerVersions.current.set(queryId, (evidencePlannerVersions.current.get(queryId) ?? 0) + 1);
     patchQuery(queryId, (item) => ({ ...item, status: "running" }));
-    window.setTimeout(() => {
-      const results = corpus.length ? searchCorpus(corpus, query.text) : [];
-      patchQuery(queryId, (item) => ({
-        ...item,
-        status: "complete",
-        evidence: results,
-      }));
-    }, 720);
+    let retrievalTextEn = query.retrievalTextEn ?? query.text;
+    try {
+      const response = await fetch("/api/language", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "query_to_en", text: query.text }),
+      });
+      const payload = await response.json();
+      if (typeof payload.retrievalQueryEn === "string" && payload.retrievalQueryEn.trim()) {
+        retrievalTextEn = payload.retrievalQueryEn.trim();
+      }
+    } catch {
+      // English queries and local lexical matching remain usable without the language bridge.
+    }
+
+    const rawResults = corpus.length ? searchCorpus(corpus, retrievalTextEn) : [];
+    const results = await translateEvidence(rawResults);
+    patchQuery(queryId, (item) => ({
+      ...item,
+      retrievalTextEn,
+      status: "complete",
+      evidence: results,
+    }));
+    recordDecision("query_run", `${topic.name}: ${query.text}`);
+    if (results.length) requestEvidenceAssessment(topic, { ...query, retrievalTextEn, evidence: results }, results);
   };
 
   const toggleTopic = (topicId: string) => {
@@ -400,58 +414,58 @@ export default function Home() {
     ));
   };
 
-  const requestEvidenceSuggestion = (
+  const requestEvidenceAssessment = async (
     topic: Topic,
     query: ExploreQuery,
     evidence: Evidence[],
-    version: number,
   ) => {
-    const existingTimer = evidencePlannerTimers.current.get(query.id);
-    if (existingTimer) window.clearTimeout(existingTimer);
-    const timer = window.setTimeout(async () => {
-      evidencePlannerTimers.current.delete(query.id);
-      try {
-        const response = await fetch("/api/planner", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            mode: "evidence",
-            currentTopic: { id: topic.id, name: topic.name },
-            currentQuery: { id: query.id, text: query.text },
-            savedEvidence: evidence.map((item) => ({
-              id: item.id,
-              project: item.project,
-              strategy: item.strategy,
-              intention: item.intention,
-              quote: item.quote,
-            })),
-            existingQueries: topics.flatMap((item) => item.queries.map((entry) => entry.text)),
-            existingProposals: proposals.map((item) => item.title),
-            dismissedSuggestions,
-          }),
-        });
-        const plan = await response.json();
-        if (evidencePlannerVersions.current.get(query.id) !== version) return;
-        if (plan.action !== "suggest_query" || !plan.proposal?.title) return;
-        const suggestion: Proposal = {
-          id: makeId("proposal"),
-          kind: "query",
-          title: plan.proposal.title,
-          topicId: topic.id,
-          queryId: query.id,
-          reason: plan.proposal.reason,
-          source: "evidence",
-        };
-        setProposals((items) => {
-          const duplicate = items.some((item) => item.title.trim().toLowerCase() === suggestion.title.trim().toLowerCase());
-          if (duplicate) return items;
-          return [suggestion, ...items.filter((item) => item.queryId !== query.id)].slice(0, 5);
-        });
-      } catch {
-        // Saving remains successful even when the optional planner is unavailable.
-      }
-    }, 1100);
-    evidencePlannerTimers.current.set(query.id, timer);
+    const version = (evidencePlannerVersions.current.get(query.id) ?? 0) + 1;
+    evidencePlannerVersions.current.set(query.id, version);
+    try {
+      const response = await fetch("/api/planner", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "evidence",
+          projectBrief: project?.brief ?? "",
+          topics: topics.map((item) => ({
+            id: item.id,
+            name: item.name,
+            queries: item.queries.map((entry) => ({ id: entry.id, text: entry.text, status: entry.status })),
+          })),
+          currentTopic: { id: topic.id, name: topic.name },
+          currentQuery: { id: query.id, text: query.text },
+          evidence: evidence.map((item) => ({
+            id: item.id,
+            project: item.project,
+            strategy: item.strategy,
+            intention: item.intention,
+            quote: item.quote,
+          })),
+          savedEvidence: savedEvidence.slice(-12),
+          rejectedEvidence: rejectedEvidence.slice(-12),
+          existingProposals: proposals.map((item) => item.title),
+          dismissedSuggestions,
+          decisions: decisions.slice(-16),
+        }),
+      });
+      const plan = await response.json();
+      if (evidencePlannerVersions.current.get(query.id) !== version) return;
+      if (!["refine_existing", "suggest_new_direction"].includes(plan.action) || !plan.proposal?.title) return;
+      const suggestion: Proposal = {
+        id: makeId("proposal"),
+        kind: "query",
+        title: plan.proposal.title,
+        topicId: topic.id,
+        queryId: plan.proposal.targetQueryId ?? query.id,
+        reason: plan.proposal.reason,
+        source: "evidence",
+        relation: plan.action === "refine_existing" ? "refinement" : "new_direction",
+      };
+      setProposals((items) => [suggestion, ...items.filter((item) => item.queryId !== query.id)].slice(0, 5));
+    } catch {
+      // Retrieval remains complete when optional evidence planning is unavailable.
+    }
   };
 
   const toggleEvidence = (topicId: string, queryId: string, evidenceId: string, action: "saved" | "rejected") => {
@@ -464,22 +478,15 @@ export default function Home() {
         : item,
     );
     patchQuery(queryId, (item) => ({ ...item, evidence }));
-    const version = (evidencePlannerVersions.current.get(queryId) ?? 0) + 1;
-    evidencePlannerVersions.current.set(queryId, version);
-
-    const selected = evidence.filter((item) => item.saved && !item.rejected);
-    if (selected.length > 0 && action === "saved" && evidence.find((item) => item.id === evidenceId)?.saved) {
-      requestEvidenceSuggestion(topic, { ...query, evidence }, selected, version);
-    } else if (selected.length === 0) {
-      const timer = evidencePlannerTimers.current.get(queryId);
-      if (timer) window.clearTimeout(timer);
-      evidencePlannerTimers.current.delete(queryId);
-      setProposals((items) => items.filter((proposal) => proposal.queryId !== queryId));
-    }
+    const selected = evidence.find((item) => item.id === evidenceId);
+    recordDecision(
+      action === "saved" ? "evidence_saved" : "evidence_rejected",
+      `${selected?.project ?? evidenceId}: ${selected?.strategy ?? ""}`,
+    );
   };
 
   const addTopic = (name?: string) => {
-    const topicName = name ?? window.prompt("Topic name");
+    const topicName = name ?? window.prompt("概念名称");
     if (!topicName?.trim()) return;
     const newTopic: Topic = {
       id: makeId("topic"),
@@ -489,13 +496,14 @@ export default function Home() {
       queries: [],
     };
     setTopics((items) => [...items, newTopic]);
+    recordDecision("topic_added", newTopic.name);
     window.setTimeout(() => {
       setTopics((items) => items.map((item) => item.id === newTopic.id ? { ...item, fresh: false } : item));
     }, 900);
   };
 
   const addQuery = (topicId: string, text?: string) => {
-    const queryText = text ?? window.prompt("Inquiry");
+    const queryText = text ?? window.prompt("查询问题");
     if (!queryText?.trim()) return;
     setTopics((items) => items.map((topic) => topic.id === topicId ? {
       ...topic,
@@ -507,14 +515,16 @@ export default function Home() {
         evidence: [],
       }],
     } : topic));
+    recordDecision("query_added", `${topicId}: ${queryText.trim()}`);
   };
 
   const editQuery = (queryId: string) => {
     const existing = topics.flatMap((topic) => topic.queries).find((query) => query.id === queryId);
     if (!existing) return;
-    const nextText = window.prompt("Edit inquiry", existing.text);
+    const nextText = window.prompt("编辑查询", existing.text);
     if (!nextText?.trim()) return;
     patchQuery(queryId, (query) => ({ ...query, text: nextText.trim(), status: "idle", evidence: [] }));
+    recordDecision("query_edited", `${existing.text} -> ${nextText.trim()}`);
   };
 
   const archiveQuery = (queryId: string) => {
@@ -524,21 +534,23 @@ export default function Home() {
       queries: topic.queries.filter((query) => query.id !== queryId),
     })));
     setProposals((items) => items.filter((proposal) => proposal.queryId !== queryId));
+    recordDecision("query_archived", queryId);
   };
 
   const renameTopic = (topicId: string) => {
     const topic = topics.find((item) => item.id === topicId);
     if (!topic) return;
-    const name = window.prompt("Rename topic", topic.name);
+    const name = window.prompt("重命名概念", topic.name);
     if (!name?.trim()) return;
     setTopics((items) => items.map((item) => item.id === topicId ? { ...item, name: name.trim() } : item));
+    recordDecision("topic_renamed", `${topic.name} -> ${name.trim()}`);
     setOpenTopicMenu(null);
   };
 
   const archiveTopic = (topicId: string, skipConfirm = false) => {
     const topic = topics.find((item) => item.id === topicId);
     if (!topic) return;
-    if (!skipConfirm && topic.queries.length && !window.confirm(`Archive “${topic.name}” and its exploration history?`)) return;
+    if (!skipConfirm && topic.queries.length && !window.confirm(`归档“${topic.name}”及其探索记录？`)) return;
     topic.queries.forEach((query) => {
       evidencePlannerVersions.current.set(query.id, (evidencePlannerVersions.current.get(query.id) ?? 0) + 1);
     });
@@ -546,25 +558,88 @@ export default function Home() {
     setTopics((items) => items.filter((item) => item.id !== topicId));
     setProposals((items) => items.filter((proposal) => proposal.topicId !== topicId));
     setOpenTopicMenu(null);
+    recordDecision("topic_archived", topic.name);
   };
 
   const dismissProposal = (proposal: Proposal) => {
     setDismissedSuggestions((items) => [...new Set([...items, proposal.title])].slice(-24));
     setProposals((items) => items.filter((item) => item.id !== proposal.id));
+    recordDecision("proposal_rejected", proposal.title);
   };
 
   const acceptProposal = (proposal: Proposal) => {
     if (proposal.kind === "topic") addTopic(proposal.title);
-    else if (proposal.topicId) addQuery(proposal.topicId, proposal.title);
+    else if (proposal.relation === "refinement" && proposal.queryId) {
+      patchQuery(proposal.queryId, (query) => ({ ...query, text: proposal.title, retrievalTextEn: undefined, status: "idle", evidence: [] }));
+      recordDecision("query_refinement_accepted", proposal.title);
+    } else if (proposal.topicId) addQuery(proposal.topicId, proposal.title);
     setProposals((items) => items.filter((item) => item.id !== proposal.id));
+    recordDecision("proposal_accepted", proposal.title);
   };
 
   const editProposal = (proposal: Proposal) => {
-    const nextTitle = window.prompt("Edit suggestion", proposal.title);
+    const nextTitle = window.prompt("编辑建议", proposal.title);
     if (!nextTitle?.trim()) return;
     setProposals((items) => items.map((item) =>
       item.id === proposal.id ? { ...item, title: nextTitle.trim() } : item,
     ));
+  };
+
+  const initialiseProject = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!draftBrief.trim() || initialising) return;
+    setInitialising(true);
+    const nextProject: ProjectState = {
+      title: draftTitle.trim() || "未命名建筑项目",
+      brief: draftBrief.trim(),
+      summary: draftBrief.trim().slice(0, 140),
+    };
+    setProject(nextProject);
+    setTopics([]);
+    setArchivedTopics([]);
+    setProposals([]);
+    setMessages([]);
+    setDecisions([]);
+    try {
+      const response = await fetch("/api/planner", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "initialize", projectBrief: nextProject.brief, message: draftInstruction.trim() }),
+      });
+      const plan = await response.json();
+      if (typeof plan.summary === "string" && plan.summary.trim()) {
+        setProject({ ...nextProject, summary: plan.summary.trim() });
+      }
+      if (Array.isArray(plan.topics)) {
+        setTopics(plan.topics.slice(0, 6).map((topic: { name?: string; queries?: string[] }, index: number) => ({
+          id: makeId(`topic-${index + 1}`),
+          name: String(topic.name ?? `探索方向 ${index + 1}`).slice(0, 80),
+          expanded: index === 0,
+          fresh: true,
+          queries: (topic.queries ?? []).slice(0, 4).map((text) => ({ id: makeId("query"), text, status: "idle" as const, evidence: [] })),
+        })));
+      }
+      setMessages([{ id: makeId("message"), role: "assistant", text: plan.assistant || "任务书已建立。你可以继续讨论设计倾向，或直接编辑左侧探索计划。" }]);
+    } catch {
+      setMessages([{ id: makeId("message"), role: "assistant", text: "任务书已保存。智能解析暂不可用，你仍可手动添加概念和查询。" }]);
+    } finally {
+      setInitialising(false);
+    }
+  };
+
+  const resetProject = () => {
+    if (project && !window.confirm("开始新项目将清空当前设备上的探索状态，是否继续？")) return;
+    setProject(null);
+    setTopics([]);
+    setArchivedTopics([]);
+    setProposals([]);
+    setDismissedSuggestions([]);
+    setDecisions([]);
+    setMessages([]);
+    setDraftTitle("");
+    setDraftBrief("");
+    setDraftInstruction("");
+    window.localStorage.removeItem(STORAGE_KEY);
   };
 
   const submitChat = async (event: FormEvent) => {
@@ -580,7 +655,7 @@ export default function Home() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           message: text,
-          projectBrief: PROJECT_BRIEF,
+          projectBrief: project?.brief ?? "",
           history: messages.slice(-12).map((entry) => ({ role: entry.role, text: entry.text })),
           topics: topics.map((topic) => ({
             id: topic.id,
@@ -594,6 +669,16 @@ export default function Home() {
             intention: item.intention,
             quote: item.quote,
           })),
+          rejectedEvidence: rejectedEvidence.slice(-8).map((item) => ({
+            id: item.id,
+            project: item.project,
+            strategy: item.strategy,
+            intention: item.intention,
+            quote: item.quote,
+          })),
+          archivedTopics: archivedTopics.map((topic) => ({ id: topic.id, name: topic.name })),
+          dismissedSuggestions,
+          decisions: decisions.slice(-16),
         }),
       });
       const plan = await response.json();
@@ -636,7 +721,7 @@ export default function Home() {
       setMessages((items) => [...items, {
         id: makeId("message"),
         role: "assistant",
-        text: typeof plan.assistant === "string" ? plan.assistant : "I could not safely interpret that request, so the workspace was not changed.",
+        text: typeof plan.assistant === "string" ? plan.assistant : "我暂时无法安全地理解这项请求，因此没有修改工作区。",
       }]);
       if (plan.action === "propose_topic" || plan.action === "propose_query") {
         window.setTimeout(() => proposalRef.current?.scrollIntoView({ behavior: "smooth", block: "center" }), 120);
@@ -645,33 +730,98 @@ export default function Home() {
       setMessages((items) => [...items, {
         id: makeId("message"),
         role: "assistant",
-        text: "The design partner is temporarily unavailable. Your workspace has not been changed.",
+        text: "设计伙伴暂时不可用，工作区没有发生变化。",
       }]);
     }
   };
 
+  const loadBriefFile = async (file?: File) => {
+    if (!file) return;
+    if (!/\.(txt|md|json)$/i.test(file.name)) {
+      window.alert("当前MVP支持 TXT、Markdown 和 JSON 文本任务书；PDF请先复制正文。 ");
+      return;
+    }
+    setDraftBrief(await file.text());
+    if (!draftTitle) setDraftTitle(file.name.replace(/\.[^.]+$/, ""));
+  };
+
+  if (!project) {
+    return (
+      <main className="app-shell onboarding-shell">
+        <section className="workspace onboarding-workspace" aria-label="新建先例探索">
+          <header className="workspace-header">
+            <div>
+              <span className="eyebrow">Precedent Studio</span>
+              <h1>开始新的先例探索</h1>
+            </div>
+            <span className="corpus-status">{corpusStatus}</span>
+          </header>
+          <form className="brief-setup" onSubmit={initialiseProject}>
+            <div className="setup-intro">
+              <span className="section-label">项目任务书</span>
+              <h2>从真实项目开始，而不是从预设情景开始。</h2>
+              <p>粘贴任务书正文，并可补充一句当前设计倾向。系统会建立一份可编辑的先例探索计划。</p>
+            </div>
+            <label>
+              <span>项目名称</span>
+              <input value={draftTitle} onChange={(event) => setDraftTitle(event.target.value)} placeholder="例如：滨水社区文化中心" />
+            </label>
+            <label>
+              <span>任务书正文</span>
+              <textarea value={draftBrief} onChange={(event) => setDraftBrief(event.target.value)} placeholder="粘贴任务书、场地条件与功能要求……" />
+            </label>
+            <label>
+              <span>补充指令（可选）</span>
+              <textarea className="short-input" value={draftInstruction} onChange={(event) => setDraftInstruction(event.target.value)} placeholder="例如：先解析任务书；或：我希望首层尽量开放。" />
+            </label>
+            <div className="setup-actions">
+              <label className="quiet-button file-button">
+                上传文本
+                <input type="file" accept=".txt,.md,.json,text/plain,text/markdown,application/json" onChange={(event) => loadBriefFile(event.target.files?.[0])} />
+              </label>
+              <button className="start-button" type="submit" disabled={!draftBrief.trim() || initialising}>
+                {initialising ? "正在解析…" : "开始解析"}
+              </button>
+            </div>
+          </form>
+        </section>
+        <aside className="chat-panel onboarding-chat" aria-label="设计伙伴说明">
+          <header className="chat-header">
+            <div className="ai-orb">A</div>
+            <div><h2>设计伙伴</h2><span>等待你的任务书</span></div>
+          </header>
+          <div className="onboarding-note">
+            <span className="section-label">工作方式</span>
+            <p>任务书与对话形成左侧探索计划；查询连接英文案例库；证据只在确实带来新方向时提出建议。</p>
+          </div>
+        </aside>
+      </main>
+    );
+  }
+
   return (
     <main className="app-shell">
-      <section className="workspace" aria-label="Exploration workspace">
+      <section className="workspace" aria-label="先例探索工作区">
         <header className="workspace-header">
           <div>
             <span className="eyebrow">Precedent Studio</span>
-            <h1>Exploration workspace</h1>
+            <h1>先例探索工作区</h1>
           </div>
           <div className="header-actions">
             <span className="corpus-status">{corpusStatus}</span>
-            <button className="quiet-button" onClick={() => setModal("summary")}>Generate summary</button>
+            <button className="quiet-button" onClick={() => setModal("summary")}>生成总结</button>
+            <button className="quiet-button" onClick={resetProject}>新建项目</button>
           </div>
         </header>
 
         <div className="brief-block">
-          <div className="section-label">Project brief</div>
+          <div className="section-label">项目任务书</div>
           <div className="brief-row">
             <div>
-              <h2>Community Cultural Centre</h2>
-              <p>A flood-aware civic building with an open, continuously public ground floor.</p>
+              <h2>{project.title}</h2>
+              <p>{project.summary}</p>
             </div>
-            <button className="text-button" onClick={() => setModal("brief")}>View brief</button>
+            <button className="text-button" onClick={() => setModal("brief")}>查看任务书</button>
           </div>
         </div>
 
@@ -684,7 +834,7 @@ export default function Home() {
                   <button className="topic-heading" onClick={() => toggleTopic(topic.id)} aria-expanded={topic.expanded}>
                     <span className={`chevron ${topic.expanded ? "open" : ""}`}>›</span>
                     <span>{topic.name}</span>
-                    <span className="topic-count">{topic.queries.length} {topic.queries.length === 1 ? "query" : "queries"}</span>
+                    <span className="topic-count">{topic.queries.length} 个查询</span>
                   </button>
                   <button
                     className="topic-menu"
@@ -694,9 +844,9 @@ export default function Home() {
                   >•••</button>
                   {openTopicMenu === topic.id && (
                     <div className="topic-action-menu">
-                      <button onClick={() => renameTopic(topic.id)}>Rename</button>
-                      <button onClick={() => { addQuery(topic.id); setOpenTopicMenu(null); }}>Add query</button>
-                      <button className="archive-action" onClick={() => archiveTopic(topic.id)}>Archive</button>
+                      <button onClick={() => renameTopic(topic.id)}>重命名</button>
+                      <button onClick={() => { addQuery(topic.id); setOpenTopicMenu(null); }}>添加查询</button>
+                      <button className="archive-action" onClick={() => archiveTopic(topic.id)}>归档</button>
                     </div>
                   )}
                 </div>
@@ -709,9 +859,9 @@ export default function Home() {
                         <div className="query-main">
                           <p>{query.text}</p>
                           <div className={`query-meta ${query.status === "idle" ? "muted" : ""}`}>
-                            {query.status === "running" && <><span className="loading-dot" /> Searching source-grounded propositions…</>}
-                            {query.status === "complete" && <><span className="status-dot" /> Completed · {query.evidence.filter((item) => !item.rejected).length} precedents</>}
-                            {query.status === "idle" && "Ready to explore"}
+                            {query.status === "running" && <><span className="loading-dot" /> 正在检索来源可追溯命题…</>}
+                            {query.status === "complete" && <><span className="status-dot" /> 已完成 · {query.evidence.filter((item) => !item.rejected).length} 个先例</>}
+                            {query.status === "idle" && "等待探索"}
                           </div>
 
                           {query.status === "complete" && query.evidence.length > 0 && (
@@ -724,26 +874,26 @@ export default function Home() {
                                     <article className="evidence-card" key={item.id}>
                                       <div className="image-wrap">
                                         {item.imageUrl ? <img src={item.imageUrl} alt={item.project} /> : <div className="image-placeholder" />}
-                                        <span>{item.year || "Precedent"}</span>
+                                        <span>{item.year || "先例"}</span>
                                       </div>
                                       <div className="evidence-copy">
                                         <span className="evidence-project">{item.project}</span>
-                                        <strong>{item.strategy}</strong>
-                                        <p>{item.intention}</p>
+                                        <strong>{item.strategyZh || item.strategy}</strong>
+                                        <p>{item.intentionZh || item.intention}</p>
                                       </div>
                                       <div className="evidence-actions">
                                         <button className={item.saved ? "saved" : ""} onClick={() => toggleEvidence(topic.id, query.id, item.id, "saved")}>
-                                          {item.saved ? "♥ Saved" : "♡ Save"}
+                                          {item.saved ? "♥ 已收藏" : "♡ 收藏"}
                                         </button>
-                                        <button onClick={() => toggleEvidence(topic.id, query.id, item.id, "rejected")}>Not relevant</button>
-                                        <a href={item.sourceUrl} target="_blank" rel="noreferrer">Source ↗</a>
+                                        <button onClick={() => toggleEvidence(topic.id, query.id, item.id, "rejected")}>{item.rejected ? "已标记不相关" : "不相关"}</button>
+                                        <a href={item.sourceUrl} target="_blank" rel="noreferrer">来源 ↗</a>
                                       </div>
                                     </article>
                                   ))}
                               </div>
                               {query.evidence.length > 2 && (
                                 <button className="text-button view-all" onClick={() => patchQuery(query.id, (item) => ({ ...item, showAll: !item.showAll }))}>
-                                  {query.showAll ? "Show less" : `View all ${query.evidence.length} precedents`}
+                                  {query.showAll ? "收起" : `查看全部 ${query.evidence.length} 个先例`}
                                 </button>
                               )}
                             </>
@@ -751,15 +901,14 @@ export default function Home() {
 
                           {query.status === "complete" && query.evidence.length === 0 && (
                             <div className="empty-results">
-                              No direct source-grounded match. Edit the query with a more specific
-                              architectural move, intention, or spatial condition.
+                              没有找到直接的来源可追溯命题。可以用更具体的建筑操作、设计意图或空间条件改写查询。
                             </div>
                           )}
                         </div>
                         <div className="row-actions">
-                          <button className="primary-action" onClick={() => runQuery(topic.id, query.id)}>Run</button>
-                          <button onClick={() => editQuery(query.id)}>Edit</button>
-                          <button onClick={() => archiveQuery(query.id)}>Archive</button>
+                          <button className="primary-action" onClick={() => runQuery(topic.id, query.id)}>运行</button>
+                          <button onClick={() => editQuery(query.id)}>编辑</button>
+                          <button onClick={() => archiveQuery(query.id)}>归档</button>
                         </div>
                       </div>
                     ))}
@@ -768,18 +917,18 @@ export default function Home() {
                       <div className="proposal-card" key={proposal.id} ref={index === 0 ? proposalRef : undefined}>
                         <span className="proposal-mark">✦</span>
                         <div>
-                          <span className="proposal-label">Suggested {proposal.source === "evidence" ? "from saved evidence" : "from conversation"}</span>
+                          <span className="proposal-label">{proposal.source === "evidence" ? (proposal.relation === "refinement" ? "证据提示：细化当前查询" : "证据提示：新的探索方向") : "来自对话的建议"}</span>
                           <p>{proposal.title}</p>
                           {proposal.reason && <span className="proposal-reason">{proposal.reason}</span>}
                           <div className="proposal-actions">
-                            <button className="accept" onClick={() => acceptProposal(proposal)}>Add</button>
-                            <button onClick={() => editProposal(proposal)}>Edit</button>
-                            <button onClick={() => dismissProposal(proposal)}>Ignore</button>
+                            <button className="accept" onClick={() => acceptProposal(proposal)}>{proposal.relation === "refinement" ? "替换原查询" : "添加"}</button>
+                            <button onClick={() => editProposal(proposal)}>编辑</button>
+                            <button onClick={() => dismissProposal(proposal)}>忽略</button>
                           </div>
                         </div>
                       </div>
                     ))}
-                    <button className="add-query" onClick={() => addQuery(topic.id)}>+ Add query</button>
+                    <button className="add-query" onClick={() => addQuery(topic.id)}>+ 添加查询</button>
                   </div>
                 )}
               </article>
@@ -791,27 +940,27 @@ export default function Home() {
               <div className="topic-heading">
                 <span className="proposal-mark">✦</span>
                 <span>{proposal.title}</span>
-                <span className="suggested-badge">Suggested</span>
+                <span className="suggested-badge">建议</span>
                 <div className="inline-proposal-actions">
-                  <button onClick={() => acceptProposal(proposal)}>Add</button>
-                  <button onClick={() => editProposal(proposal)}>Edit</button>
-                  <button onClick={() => dismissProposal(proposal)}>Ignore</button>
+                  <button onClick={() => acceptProposal(proposal)}>添加</button>
+                  <button onClick={() => editProposal(proposal)}>编辑</button>
+                  <button onClick={() => dismissProposal(proposal)}>忽略</button>
                 </div>
               </div>
             </article>
           ))}
         </div>
 
-        <button className="add-topic" onClick={() => addTopic()}>+ Add topic</button>
-        {archivedTopics.length > 0 && <div className="archive-note">{archivedTopics.length} archived topic{archivedTopics.length > 1 ? "s" : ""}</div>}
+        <button className="add-topic" onClick={() => addTopic()}>+ 添加概念</button>
+        {archivedTopics.length > 0 && <div className="archive-note">已归档 {archivedTopics.length} 个概念</div>}
       </section>
 
       <aside className="chat-panel" aria-label="AI chat">
         <header className="chat-header">
           <div className="ai-orb">A</div>
           <div>
-            <h2>Design partner</h2>
-            <span>Grounded in your workspace</span>
+            <h2>设计伙伴</h2>
+            <span>基于当前工作区</span>
           </div>
           <button className="icon-button" aria-label="Chat options">•••</button>
         </header>
@@ -825,16 +974,16 @@ export default function Home() {
           ))}
           {proposals.length > 0 && (
             <button className="chat-proposal-count" onClick={() => proposalRef.current?.scrollIntoView({ behavior: "smooth", block: "center" })}>
-              <span>{proposals.length}</span> new suggestion{proposals.length > 1 ? "s" : ""} in workspace ↗
+              <span>{proposals.length}</span> 条待确认建议在工作区 ↗
             </button>
           )}
         </div>
 
         <form className="composer" onSubmit={submitChat}>
-          <textarea value={message} onChange={(event) => setMessage(event.target.value)} placeholder="Discuss an intention or change the plan…" aria-label="Message AI" />
+          <textarea value={message} onChange={(event) => setMessage(event.target.value)} placeholder="讨论设计意图，或明确修改探索计划……" aria-label="给设计伙伴发送消息" />
           <div className="composer-footer">
             <button type="button" className="attach-button" aria-label="Attach brief">＋</button>
-            <button type="submit" className="send-button" disabled={!message.trim()}>Send ↗</button>
+            <button type="submit" className="send-button" disabled={!message.trim()}>发送 ↗</button>
           </div>
         </form>
       </aside>
@@ -843,27 +992,26 @@ export default function Home() {
         <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
           if (event.target === event.currentTarget) setModal(null);
         }}>
-          <section className="modal-card" role="dialog" aria-modal="true" aria-label={modal === "brief" ? "Project brief" : "Exploration summary"}>
+          <section className="modal-card" role="dialog" aria-modal="true" aria-label={modal === "brief" ? "项目任务书" : "探索总结"}>
             <button className="modal-close" onClick={() => setModal(null)} aria-label="Close">×</button>
             {modal === "brief" ? (
               <>
-                <span className="section-label">Project brief</span>
-                <h2>Community Cultural Centre</h2>
-                <p>Develop an inclusive community cultural centre on a flood-prone urban site. The proposal should maintain a publicly accessible ground plane, organise service access without fragmenting civic activity, and use passive climatic strategies to support shaded, naturally ventilated transitional spaces.</p>
-                <div className="brief-tags"><span>Public realm</span><span>Flood resilience</span><span>Passive climate</span></div>
+                <span className="section-label">项目任务书</span>
+                <h2>{project.title}</h2>
+                <p>{project.brief}</p>
               </>
             ) : (
               <>
-                <span className="section-label">Design exploration summary</span>
-                <h2>Current directions</h2>
+                <span className="section-label">设计探索总结</span>
+                <h2>当前方向</h2>
                 {savedEvidence.length ? savedEvidence.map((item) => (
                   <div className="summary-item" key={`${item.id}-${item.topic}`}>
                     <span>{item.topic}</span>
-                    <strong>{item.strategy}</strong>
-                    <p>{item.intention}</p>
+                    <strong>{item.strategyZh || item.strategy}</strong>
+                    <p>{item.intentionZh || item.intention}</p>
                     <a href={item.sourceUrl} target="_blank" rel="noreferrer">{item.project} ↗</a>
                   </div>
-                )) : <p className="empty-summary">Save precedents in the workspace to assemble a source-grounded exploration summary.</p>}
+                )) : <p className="empty-summary">在工作区收藏先例后，系统会据此生成来源可追溯的探索总结。</p>}
               </>
             )}
           </section>
