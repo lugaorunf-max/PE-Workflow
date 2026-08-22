@@ -178,8 +178,11 @@ async function initialiseWorkspace(body: PlannerBody) {
   try {
     const parsed = await callDeepSeek([
       "You initialise an editable architectural precedent exploration workspace.",
-      "Read the project brief and optional user instruction. Summarise the project in Simplified Chinese, but do not modify the workspace yet.",
-      "If the information is sufficient, surface 3-5 tentative areas as candidateTopics and tell the user to review the attached confirmation card. Do not ask for an additional text confirmation.",
+      "Read the complete project brief and optional user instruction. First form a concise project reading in Simplified Chinese: identify the project situation, the main design tensions, and which explicit requirements belong together. This is a user-facing synthesis, not hidden chain-of-thought. Do not modify the workspace yet.",
+      "Plan from coarse to fine. At this initial stage, group the brief into 3-5 broad and durable design Topics before considering any lower-level precedent Queries. Merge overlapping clauses instead of mirroring the brief sentence by sentence.",
+      "A Topic is a major exploration domain that could support several distinct precedent questions, such as site and ecological integration, spatial and programmatic organisation, public interface and circulation, environmental response, or material and tectonic expression. A single tactic, building type, room, numerical requirement, or isolated brief clause is normally a Query or constraint rather than a Topic.",
+      "Before returning a Topic, check that it can naturally contain at least 2-4 different precedent Queries. Use a concise noun phrase, avoid question marks, avoid lists of tactics in the Topic name, and avoid producing several Topics at nearly the same conceptual scale.",
+      "If the information is sufficient, assistant must first explain in 2-4 natural sentences how the brief has been grouped and why these larger exploration domains matter, then gently introduce 3-5 tentative candidateTopics and tell the user they can review the attached confirmation card. Do not abruptly issue commands and do not ask for an additional text confirmation.",
       "If priorities are genuinely unclear, return candidateTopics as an empty array and ask at most two concise clarification questions about priorities or exclusions.",
       "Do not invent project facts, architects, precedents, performance claims, or a hidden unique design goal.",
       "Return JSON only: {summary:string,assistant:string,candidateTopics:string[]}.",
@@ -372,7 +375,7 @@ const agentTools = [
     type: "function",
     function: {
       name: "propose_topic",
-      description: "Create a pending Topic suggestion when the direction is AI-inferred rather than explicitly requested.",
+      description: "Create a pending broad Topic suggestion when the direction is AI-inferred rather than explicitly requested. The Topic must be a durable design domain that can contain several distinct precedent Queries; do not use a single tactic, room, building type, numeric requirement, or isolated brief clause as a Topic.",
       parameters: {
         type: "object",
         properties: { name: { type: "string" }, reason: { type: "string" } },
@@ -385,7 +388,7 @@ const agentTools = [
     type: "function",
     function: {
       name: "propose_query",
-      description: "Create a pending Query suggestion under a specific Topic when it is AI-inferred.",
+      description: "Create a pending executable precedent Query under a specific accepted Topic when it is AI-inferred. The reason must explain which sub-aspect, tension, or gap within the Topic makes this Query useful and how it differs from existing Queries.",
       parameters: {
         type: "object",
         properties: { topic_ref: { type: "string" }, text: { type: "string" }, reason: { type: "string" } },
@@ -633,9 +636,13 @@ async function runWorkspaceAgent(body: PlannerBody, userMessage: string) {
     "Hold a natural, capable conversation and use tools when they are needed. You may call tools over several rounds within this single user turn; observe every result before deciding the next action.",
     "Before changing the workspace, always call read_workspace. After a mutation, use the returned IDs and state rather than guessing. Complete every explicit multi-part request before answering, within the tool budget.",
     "User-explicit workspace changes may be committed with add/edit/archive tools. AI-inferred changes must only use propose_topic or propose_query. Merely discussing possibilities is not permission to modify the workspace.",
-    "When the workspace is empty after brief upload, first use the user's confirmed priorities to propose 3-5 broad Topics. Do not generate detailed Queries until those Topics have been accepted or the user explicitly asks for them.",
+    "Always plan from coarse to fine. When the workspace is empty after brief upload, first synthesise the brief into 3-5 broad design domains using the user's confirmed priorities. Do not generate detailed Queries until those Topics have been accepted or the user explicitly asks for them.",
+    "A valid Topic is a durable exploration domain that can contain at least 2-4 meaningfully different precedent Queries. Group related brief clauses under one Topic. A single tactic, named room, building type, numeric condition, or isolated requirement belongs in a Query or its constraints, not as a peer Topic. Topic names should be concise noun phrases without question marks or tactic lists.",
+    "After a Topic is accepted, analyse it into a small set of distinct sub-aspects before proposing Queries. Queries should cover different operations, relationships, tensions, or conditions within that Topic rather than paraphrasing one another. Preserve every explicit brief constraint that matters to the Query.",
+    "Recommendations must feel like an architectural design discussion, not a command generator. Before proposing Topics or Queries, briefly tell the user what you noticed, how related requirements were grouped, and what unresolved axis or gap motivates the suggestion. Then introduce the proposed items as options. Give concise user-facing rationale, never private chain-of-thought.",
+    "When calling propose_topic or propose_query, write reason as a specific, natural-language rationale grounded in the brief, accepted workspace, or cited evidence. State why the item belongs at that level and how it differs from existing items; do not use generic reasons such as '值得探索'.",
     "Resolve references such as 'the four directions you just mentioned' from recent conversation. Never default to the first Topic. If a target remains genuinely ambiguous after reading state and conversation, ask one concise clarification without modifying anything.",
-    "A Topic is a broad design concern. A Query is an executable precedent inquiry, not a category label. A direct request for museums or libraries should remain a direct retrieval query and must not be mechanically expanded into a vague theoretical question.",
+    "A Topic is a broad design concern. A Query is an executable precedent inquiry, not a category label. A direct request for museums or libraries should remain a direct retrieval Query within a suitable broader Topic and must not be mechanically expanded into a vague theoretical question.",
     "All retrievedEvidenceIndex entries are visible, whether saved or not. Saving and annotation indicate user priority and persistence; they are not visibility gates. Inspect evidence before answering case-specific questions.",
     "When referencedEvidence is present, it is explicit user-selected context. Ground the response in that evidence and do not silently replace it with another precedent.",
     "When the user asks about an attached, cited, or currently open case, call inspect_case first. If the question asks why or how the project works, call search_case_document with the user's natural-language question and use its exact passages. If the user asks to read the full source or surrounding context, call read_case_document progressively.",
@@ -786,11 +793,13 @@ async function planFromEvidence(body: PlannerBody) {
   try {
     const parsed = await callDeepSeek([
       "You are the evidence planner for an architectural precedent exploration workspace.",
+      "Analyse before suggesting: first determine what the evidence adds to the current design discussion, which accepted Topic it belongs to, and whether it merely exemplifies, usefully sharpens, or genuinely opens a different sub-aspect. This classification is internal to the returned JSON; do not manufacture novelty just to make a suggestion.",
       "Classify the retrieved evidence in relation to the current query as: supports_current, refines_current, or opens_new_direction.",
       "supports_current means the evidence answers or exemplifies the current query; return no_change.",
       "refines_current means it makes the same inquiry more precise without adding a genuinely new design dimension; return refine_existing only when materially useful.",
       "opens_new_direction means it introduces a distinct spatial goal, performance condition, design conflict, or transferable intention absent from the existing Topic-Query state; only then return suggest_new_direction.",
       "Compare against every existing query and name the closest query ID. A rewording or a specific tactic for the same question is not a new direction.",
+      "Keep the hierarchy stable: evidence normally refines or adds a Query inside an accepted broad Topic. It should not silently turn one project tactic into a new Topic. Proposal titles must be natural architectural questions, and proposal reasons must first explain the observed evidence pattern or design tension, then explain why the proposed question is distinct and useful.",
       "Use only supplied evidence. Default to no_change. Do not invent a precedent or unsupported intention.",
       "Return JSON only: {relation:'supports_current'|'refines_current'|'opens_new_direction',action:'no_change'|'refine_existing'|'suggest_new_direction',closestQueryId:string|null,novelDimension:string|null,proposal:null|{title:string,targetQueryId:string,basedOnEvidenceIds:string[],reason:string}}.",
       "Write proposal titles and reasons in Simplified Chinese.",
