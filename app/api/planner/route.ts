@@ -24,6 +24,7 @@ type PlannerBody = {
   existingProposals?: string[];
   dismissedSuggestions?: string[];
   decisions?: Array<{ type?: string; detail?: string }>;
+  referencedEvidence?: Array<EvidenceRecord & { selectedQuote?: string; sourceUrl?: string }>;
 };
 
 const endpoint = "https://api.deepseek.com/chat/completions";
@@ -98,8 +99,8 @@ async function initialiseWorkspace(body: PlannerBody) {
     const parsed = await callDeepSeek([
       "You initialise an editable architectural precedent exploration workspace.",
       "Read the project brief and optional user instruction. Summarise the project in Simplified Chinese, but do not modify the workspace yet.",
-      "Surface 3-5 tentative areas only as conversational possibilities, then ask at most two concise clarification questions about current priorities and exclusions.",
-      "If the user's priorities are already explicit, ask for one confirmation rather than manufacturing extra rounds.",
+      "If the information is sufficient, surface 3-5 tentative areas as candidateTopics and tell the user to review the attached confirmation card. Do not ask for an additional text confirmation.",
+      "If priorities are genuinely unclear, return candidateTopics as an empty array and ask at most two concise clarification questions about priorities or exclusions.",
       "Do not invent project facts, architects, precedents, performance claims, or a hidden unique design goal.",
       "Return JSON only: {summary:string,assistant:string,candidateTopics:string[]}.",
     ].join(" "), { projectBrief: body.projectBrief, userInstruction: body.message || "仅解析任务书" }, 1100);
@@ -426,6 +427,7 @@ async function runWorkspaceAgent(body: PlannerBody, userMessage: string) {
     "Resolve references such as 'the four directions you just mentioned' from recent conversation. Never default to the first Topic. If a target remains genuinely ambiguous after reading state and conversation, ask one concise clarification without modifying anything.",
     "A Topic is a broad design concern. A Query is an executable precedent inquiry, not a category label. A direct request for museums or libraries should remain a direct retrieval query and must not be mechanically expanded into a vague theoretical question.",
     "All retrievedEvidenceIndex entries are visible, whether saved or not. Saving and annotation indicate user priority and persistence; they are not visibility gates. Inspect evidence before answering case-specific questions.",
+    "When referencedEvidence is present, it is explicit user-selected context. Ground the response in its project, strategy, intention, exact selected quote, and source; do not silently replace it with another precedent.",
     "Do not invent architects, precedents, quotations, or project facts. Do not repeat rejected evidence or dismissed proposals. Answer in Simplified Chinese unless another language is explicitly requested.",
     "Do not expose tool-call JSON, virtual or database IDs, tool names, execution traces, or internal reasoning. Refer to Topics, Queries, and precedents by their human-readable names only. When finished, give one concise but genuinely useful final answer describing what was actually completed or what clarification is needed.",
   ].join(" ");
@@ -439,6 +441,7 @@ async function runWorkspaceAgent(body: PlannerBody, userMessage: string) {
     annotatedEvidence: (body.annotatedEvidence ?? []).slice(-20),
     dismissedSuggestions: (body.dismissedSuggestions ?? []).slice(-24),
     recentDecisions: (body.decisions ?? []).slice(-20),
+    referencedEvidence: (body.referencedEvidence ?? []).slice(-5),
   };
   const messages: AgentMessage[] = [
     { role: "system", content: system },

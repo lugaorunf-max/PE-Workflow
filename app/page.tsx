@@ -32,6 +32,11 @@ type CorpusItem = {
 };
 
 type Evidence = CorpusItem & {
+  sourceKind?: "local" | "web";
+  capturedAt?: string;
+  verificationStatus?: "curated" | "machine_verified";
+  fullText?: string;
+  imageUrls?: string[];
   saved?: boolean;
   rejected?: boolean;
   strategyZh?: string;
@@ -60,6 +65,10 @@ type ExploreQuery = {
   status: QueryStatus;
   evidence: Evidence[];
   showAll?: boolean;
+  sourceMode?: "local" | "web";
+  visibleEvidenceIds?: string[];
+  seenEvidenceIds?: string[];
+  savedView?: boolean;
 };
 
 type Topic = {
@@ -103,6 +112,18 @@ type ProjectDetail = {
 };
 
 type EvidenceDetailSelection = { topicId: string; queryId: string; evidenceId: string };
+type EvidenceCitation = {
+  id: string;
+  topicId: string;
+  queryId: string;
+  evidenceId: string;
+  project: string;
+  strategy: string;
+  intention: string;
+  quote: string;
+  sourceUrl: string;
+  selectedQuote?: string;
+};
 
 type ProjectState = { title: string; brief: string; summary: string };
 type Decision = { id: string; type: string; detail: string; createdAt: number };
@@ -240,6 +261,7 @@ function EvidenceCard({
   item,
   onOpen,
   onToggle,
+  onCite,
   onAddAnnotation,
   onToggleAnnotationDisplay,
   onDragStart,
@@ -248,6 +270,7 @@ function EvidenceCard({
   item: Evidence;
   onOpen: () => void;
   onToggle: (action: "saved" | "rejected") => void;
+  onCite: () => void;
   onAddAnnotation: () => void;
   onToggleAnnotationDisplay: () => void;
   onDragStart: (event: ReactDragEvent<HTMLButtonElement>) => void;
@@ -281,6 +304,7 @@ function EvidenceCard({
           {item.imageUrl ? <div className="image-wrap">
             <img src={item.imageUrl} alt={item.project} loading="lazy" />
             <span>{item.year || "先例"}</span>
+            {item.sourceKind === "web" && <em className="web-evidence-badge">WEB EVIDENCE</em>}
           </div> : <div className="image-placeholder" />}
         </div>
         <div className="evidence-copy">
@@ -303,6 +327,7 @@ function EvidenceCard({
         <button className={item.saved ? "saved" : ""} onClick={(event) => { event.stopPropagation(); onToggle("saved"); event.currentTarget.blur(); }}>
           {item.saved ? "♥ 已收藏" : "♡ 收藏"}
         </button>
+        <button onClick={(event) => { event.stopPropagation(); onCite(); event.currentTarget.blur(); }}>引用</button>
         <button onClick={(event) => { event.stopPropagation(); onAddAnnotation(); event.currentTarget.blur(); }}>批注</button>
         <button onClick={(event) => { event.stopPropagation(); onToggle("rejected"); event.currentTarget.blur(); }}>移出</button>
       </div>
@@ -324,11 +349,13 @@ function EvidenceDetailModal({
   onClose,
   onToggle,
   onAddAnnotation,
+  onCite,
 }: {
   item: Evidence;
   onClose: () => void;
   onToggle: (action: "saved" | "rejected") => void;
   onAddAnnotation: (annotation: Omit<EvidenceAnnotation, "id" | "evidenceId" | "createdAt">) => void;
+  onCite: (selectedQuote?: string) => void;
 }) {
   const [detail, setDetail] = useState<ProjectDetail | null>(() => projectDetailCache.get(item.projectId) ?? null);
   const sourceRef = useRef<HTMLDivElement>(null);
@@ -336,17 +363,23 @@ function EvidenceDetailModal({
   const [openAnnotationId, setOpenAnnotationId] = useState<string | null>(null);
 
   useEffect(() => {
+    if (item.sourceKind === "web") {
+      setDetail(null);
+      return;
+    }
     let active = true;
     loadProjectDetail(item.projectId)
       .then((payload) => { if (active) setDetail(payload); })
       .catch(() => undefined);
     return () => { active = false; };
-  }, [item.projectId]);
+  }, [item.projectId, item.sourceKind]);
 
   const images = useMemo(() => {
-    const candidates = [item.imageUrl, ...(detail?.images ?? []).map((image) => image.url)].filter(Boolean);
+    const candidates = [item.imageUrl, ...(item.imageUrls ?? []), ...(detail?.images ?? []).map((image) => image.url)].filter(Boolean);
     return [...new Set(candidates)].slice(0, 12);
-  }, [detail, item.imageUrl]);
+  }, [detail, item.imageUrl, item.imageUrls]);
+
+  const sourceText = detail?.fullText || item.fullText || item.quote;
 
   useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
@@ -397,15 +430,15 @@ function EvidenceDetailModal({
   });
 
   const commitSourceAnnotation = () => {
-    if (!selection || !detail?.fullText) return;
+    if (!selection || !sourceText) return;
     const note = window.prompt("为选中的原文添加批注");
     if (!note?.trim()) return;
     onAddAnnotation({
       type: "source_span",
       note: note.trim(),
       selectedQuote: selection.quote,
-      prefix: detail.fullText.slice(Math.max(0, selection.start - 60), selection.start),
-      suffix: detail.fullText.slice(selection.end, selection.end + 60),
+      prefix: sourceText.slice(Math.max(0, selection.start - 60), selection.start),
+      suffix: sourceText.slice(selection.end, selection.end + 60),
       start: selection.start,
       end: selection.end,
     });
@@ -444,15 +477,16 @@ function EvidenceDetailModal({
     <div className="evidence-modal-backdrop" role="presentation" onMouseDown={(event) => {
       if (event.target === event.currentTarget) onClose();
     }}>
-      <section className="evidence-modal-card" role="dialog" aria-modal="true" aria-label={`${item.project} 案例详情`}>
+      <section className="evidence-modal-card" role="dialog" aria-modal={false} aria-label={`${item.project} 案例详情`}>
         <header className="evidence-modal-header">
           <div>
-            <span className="section-label">来源可追溯案例</span>
+            <span className="section-label">{item.sourceKind === "web" ? "联网证据 · 机器核验" : "来源可追溯案例库"}</span>
             <h2>{item.project}</h2>
             <p>{[item.year, item.region, item.family].filter(Boolean).join(" · ")}</p>
           </div>
           <div className="evidence-modal-actions">
             <button className={item.saved ? "saved" : ""} onClick={() => onToggle("saved")}>{item.saved ? "♥ 已收藏" : "♡ 收藏"}</button>
+            <button onClick={() => onCite()}>引用到对话</button>
             <button onClick={addCaseAnnotation}>添加案例批注</button>
             <button onClick={() => { onToggle("rejected"); onClose(); }}>移出结果</button>
             <button className="modal-x" onClick={onClose} aria-label="关闭案例详情">×</button>
@@ -477,22 +511,25 @@ function EvidenceDetailModal({
             <span>我的案例批注</span>
             {caseAnnotations.map((annotation) => <p key={annotation.id}>{annotation.note}</p>)}
           </section>}
-          {detail?.fullText ? (
+          {sourceText ? (
             <section className="full-source-text">
-              <div className="source-text-heading"><span>Wikipedia 项目原文</span><small>划选文字可添加批注</small></div>
+              <div className="source-text-heading"><span>{item.sourceKind === "web" ? "网页来源正文" : "Wikipedia 项目原文"}</span><small>划选文字可批注或引用到对话</small></div>
               <div
                 ref={sourceRef}
                 className="annotatable-source"
                 role="textbox"
                 aria-readonly="true"
                 tabIndex={0}
-              >{renderAnnotatedSource(detail.fullText)}</div>
+              >{renderAnnotatedSource(sourceText)}</div>
             </section>
           ) : <p className="detail-loading">正在载入项目原文…</p>}
           <a className="detail-source-link" href={item.sourceUrl} target="_blank" rel="noreferrer">查看原始来源 ↗</a>
         </div>
       </section>
-      {selection && <button className="selection-annotation-tool" style={{ left: selection.x, top: selection.y }} onMouseDown={(event) => event.preventDefault()} onClick={commitSourceAnnotation}>添加批注</button>}
+      {selection && <div className="selection-action-tool" style={{ left: selection.x, top: selection.y }} onMouseDown={(event) => event.preventDefault()}>
+        <button onClick={commitSourceAnnotation}>添加批注</button>
+        <button onClick={() => { onCite(selection.quote); window.getSelection()?.removeAllRanges(); setSelection(null); }}>引用到对话</button>
+      </div>}
     </div>
   );
 }
@@ -622,7 +659,19 @@ const stableHash = (value: string) => {
   return hash >>> 0;
 };
 
-const searchCorpus = (corpus: CorpusItem[], query: string, limit = 8) => {
+const BATCH_SIZE = 8;
+const evidenceSource = (item: Evidence) => item.sourceKind ?? "local";
+const visibleEvidenceForQuery = (query: ExploreQuery) => {
+  const available = query.evidence.filter((item) => !item.rejected);
+  if (query.savedView) return available.filter((item) => item.saved || item.annotations?.length);
+  const source = query.sourceMode ?? "local";
+  const sourceItems = available.filter((item) => evidenceSource(item) === source);
+  if (!query.visibleEvidenceIds?.length) return sourceItems.slice(0, BATCH_SIZE);
+  const visible = new Set(query.visibleEvidenceIds);
+  return sourceItems.filter((item) => visible.has(item.id));
+};
+
+const searchCorpus = (corpus: CorpusItem[], query: string, limit = 32) => {
   const queryTokens = new Set(
     tokenize(query).flatMap((token) => [token, ...aliasesFor(token).map(stemToken)]),
   );
@@ -696,6 +745,7 @@ export default function Home() {
   const [draftBrief, setDraftBrief] = useState("");
   const [draftInstruction, setDraftInstruction] = useState("");
   const [chatBusy, setChatBusy] = useState(false);
+  const [chatCitations, setChatCitations] = useState<EvidenceCitation[]>([]);
   const [workspacePercent, setWorkspacePercent] = useState(70);
   const [expandedQueries, setExpandedQueries] = useState<Record<string, boolean>>({});
   const [queryCanvasHeights, setQueryCanvasHeights] = useState<Record<string, number>>({});
@@ -897,6 +947,30 @@ export default function Home() {
     setDecisions((items) => [...items, { id: makeId("decision"), type, detail, createdAt: Date.now() }].slice(-40));
   };
 
+  const citeEvidence = (topicId: string, queryId: string, item: Evidence, selectedQuote?: string) => {
+    const citation: EvidenceCitation = {
+      id: makeId("citation"),
+      topicId,
+      queryId,
+      evidenceId: item.id,
+      project: item.project,
+      strategy: item.strategyZh || item.strategy,
+      intention: item.intentionZh || item.intention,
+      quote: item.quote,
+      sourceUrl: item.sourceUrl,
+      selectedQuote,
+    };
+    setChatCitations((items) => {
+      const withoutDuplicate = items.filter((entry) => !(
+        entry.evidenceId === citation.evidenceId && entry.selectedQuote === citation.selectedQuote
+      ));
+      return [...withoutDuplicate, citation].slice(-5);
+    });
+    recordDecision("evidence_cited", `${item.project}${selectedQuote ? `: ${selectedQuote.slice(0, 80)}` : ""}`);
+    chatPinnedToBottom.current = true;
+    window.requestAnimationFrame(() => chatThreadRef.current?.scrollTo({ top: chatThreadRef.current.scrollHeight, behavior: "smooth" }));
+  };
+
   const patchQuery = (
     queryId: string,
     patcher: (query: ExploreQuery) => ExploreQuery,
@@ -983,14 +1057,16 @@ export default function Home() {
     }
   };
 
-  const runQuery = async (topicId: string, queryId: string) => {
+  const runQuery = async (topicId: string, queryId: string, forcedMode?: "local" | "web") => {
     const topic = topics.find((item) => item.id === topicId);
     const query = topic?.queries.find((item) => item.id === queryId);
     if (!topic || !query || query.status === "running") return;
 
+    const sourceMode = forcedMode ?? query.sourceMode ?? "local";
+
     setProposals((items) => items.filter((proposal) => proposal.queryId !== queryId));
     evidencePlannerVersions.current.set(queryId, (evidencePlannerVersions.current.get(queryId) ?? 0) + 1);
-    patchQuery(queryId, (item) => ({ ...item, status: "running" }));
+    patchQuery(queryId, (item) => ({ ...item, sourceMode, savedView: false, status: "running" }));
     let retrievalTextEn = query.retrievalTextEn ?? query.text;
     try {
       const response = await fetch("/api/language", {
@@ -1006,19 +1082,88 @@ export default function Home() {
       // English queries and local lexical matching remain usable without the language bridge.
     }
 
-    const rawResults = corpus.length ? searchCorpus(corpus, retrievalTextEn) : [];
-    const results = await translateEvidence(rawResults);
-    await Promise.all(results.map((item) => loadProjectDetail(item.projectId).catch(() => null)));
+    let rawResults: Evidence[] = [];
+    if (sourceMode === "web") {
+      try {
+        const response = await fetch("/api/web-search", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query: query.text, retrievalQueryEn: retrievalTextEn, limit: 16 }),
+        });
+        const payload = await response.json();
+        rawResults = Array.isArray(payload.evidence) ? payload.evidence : [];
+      } catch {
+        rawResults = [];
+      }
+    } else {
+      rawResults = corpus.length
+        ? searchCorpus(corpus, retrievalTextEn, 32).map((item) => ({ ...item, sourceKind: "local" as const, verificationStatus: "curated" as const }))
+        : [];
+    }
+    const translated = await translateEvidence(rawResults);
+    const existing = new Map(query.evidence.map((item) => [item.id, item]));
+    const results = translated.map((item) => ({
+      ...item,
+      saved: existing.get(item.id)?.saved,
+      rejected: existing.get(item.id)?.rejected,
+      annotations: existing.get(item.id)?.annotations,
+      annotationDisplay: existing.get(item.id)?.annotationDisplay,
+    }));
+    const merged = [
+      ...query.evidence.filter((item) => evidenceSource(item) !== sourceMode),
+      ...results,
+    ];
+    const firstBatch = results.filter((item) => !item.rejected).slice(0, BATCH_SIZE);
+    await Promise.all(firstBatch.filter((item) => item.sourceKind !== "web").map((item) => loadProjectDetail(item.projectId).catch(() => null)));
     patchQuery(queryId, (item) => ({
       ...item,
+      sourceMode,
       retrievalTextEn,
       status: "complete",
-      evidence: results,
+      evidence: merged,
+      visibleEvidenceIds: firstBatch.map((entry) => entry.id),
+      seenEvidenceIds: firstBatch.map((entry) => entry.id),
+      savedView: false,
     }));
     setExpandedQueries((items) => ({ ...items, [queryId]: true }));
     setQueryCanvasHeights((items) => ({ ...items, [queryId]: items[queryId] ?? 520 }));
     recordDecision("query_run", `${topic.name}: ${query.text}`);
-    if (results.length) requestEvidenceAssessment(topic, { ...query, retrievalTextEn, evidence: results }, results);
+    if (firstBatch.length) requestEvidenceAssessment(topic, { ...query, retrievalTextEn, evidence: firstBatch }, firstBatch);
+  };
+
+  const switchQuerySource = (topicId: string, queryId: string, sourceMode: "local" | "web") => {
+    const query = topics.flatMap((topic) => topic.queries).find((item) => item.id === queryId);
+    if (!query || query.status === "running") return;
+    const cached = query.evidence.filter((item) => evidenceSource(item) === sourceMode && !item.rejected);
+    if (!cached.length) {
+      void runQuery(topicId, queryId, sourceMode);
+      return;
+    }
+    patchQuery(queryId, (item) => ({
+      ...item,
+      sourceMode,
+      savedView: false,
+      visibleEvidenceIds: cached.slice(0, BATCH_SIZE).map((entry) => entry.id),
+      seenEvidenceIds: [...new Set([...(item.seenEvidenceIds ?? []), ...cached.slice(0, BATCH_SIZE).map((entry) => entry.id)])],
+    }));
+    setExpandedQueries((items) => ({ ...items, [queryId]: true }));
+  };
+
+  const showNextEvidenceBatch = (queryId: string) => {
+    patchQuery(queryId, (query) => {
+      const pool = query.evidence.filter((item) => !item.rejected && evidenceSource(item) === (query.sourceMode ?? "local"));
+      const current = new Set(query.visibleEvidenceIds ?? []);
+      const seen = new Set(query.seenEvidenceIds ?? []);
+      let next = pool.filter((item) => !seen.has(item.id)).slice(0, BATCH_SIZE);
+      if (!next.length) next = pool.filter((item) => !current.has(item.id)).slice(0, BATCH_SIZE);
+      if (!next.length) next = pool.slice(0, BATCH_SIZE);
+      return {
+        ...query,
+        savedView: false,
+        visibleEvidenceIds: next.map((item) => item.id),
+        seenEvidenceIds: [...new Set([...(query.seenEvidenceIds ?? []), ...next.map((item) => item.id)])],
+      };
+    });
   };
 
   const toggleTopic = (topicId: string) => {
@@ -1281,7 +1426,20 @@ export default function Home() {
       if (typeof plan.summary === "string" && plan.summary.trim()) {
         setProject({ ...nextProject, summary: plan.summary.trim() });
       }
-      setMessages([{ id: makeId("message"), role: "assistant", text: plan.assistant || "任务书已建立。请先告诉我当前最关心和暂不考虑的方向；确认后我再提出候选概念。", fresh: true }]);
+      const candidates = Array.isArray(plan.candidateTopics) ? plan.candidateTopics.filter((item: unknown) => typeof item === "string" && item.trim()) : [];
+      const commandBundleId = candidates.length ? makeId("command-bundle") : undefined;
+      if (commandBundleId) setCommandBundles([{
+        id: commandBundleId,
+        status: "pending",
+        operations: candidates.map((title: string) => ({ id: makeId("command"), selected: true, type: "propose_topic", title: title.trim() })),
+      }]);
+      setMessages([{
+        id: makeId("message"),
+        role: "assistant",
+        text: plan.assistant || (candidates.length ? "我从任务书中识别出一些候选探索方向。你可以在下方直接选择并确认。" : "任务书已建立。请告诉我当前最关心和暂不考虑的方向。"),
+        fresh: true,
+        commandBundleId,
+      }]);
     } catch {
       setMessages([{ id: makeId("message"), role: "assistant", text: "任务书已保存。智能解析暂不可用，你仍可手动添加概念和查询。", fresh: true }]);
     } finally {
@@ -1305,6 +1463,7 @@ export default function Home() {
     setExpandedQueries({});
     setQueryCanvasHeights({});
     setDetailSelection(null);
+    setChatCitations([]);
     setReportSummary("");
     setReportData(null);
     window.localStorage.removeItem(STORAGE_KEY);
@@ -1460,8 +1619,10 @@ export default function Home() {
     event.preventDefault();
     const text = message.trim();
     if (!text || chatBusy) return;
+    const cited = [...chatCitations];
     setMessages((items) => [...items, { id: makeId("message"), role: "user", text }]);
     setMessage("");
+    setChatCitations([]);
     setChatBusy(true);
     chatPinnedToBottom.current = true;
 
@@ -1497,6 +1658,7 @@ export default function Home() {
           archivedTopics: archivedTopics.map((topic) => ({ id: topic.id, name: topic.name })),
           dismissedSuggestions,
           decisions: decisions.slice(-16),
+          referencedEvidence: cited,
         }),
       });
       const plan = await response.json();
@@ -1768,9 +1930,13 @@ export default function Home() {
                 {topic.expanded && (
                   <div className="topic-content">
                     {topic.queries.map((query, queryIndex) => {
-                      const activeEvidence = query.evidence.filter((item) => !item.rejected);
-                      const strategyCount = new Set(activeEvidence.map((item) => (item.strategyZh || item.strategy).trim().toLowerCase())).size;
-                      const savedCount = activeEvidence.filter((item) => item.saved).length;
+                      const poolEvidence = query.evidence.filter((item) => !item.rejected);
+                      const activeEvidence = visibleEvidenceForQuery(query);
+                      const sourceMode = query.sourceMode ?? "local";
+                      const sourceEvidence = poolEvidence.filter((item) => evidenceSource(item) === sourceMode);
+                      const strategyCount = new Set(sourceEvidence.map((item) => (item.strategyZh || item.strategy).trim().toLowerCase())).size;
+                      const savedCount = poolEvidence.filter((item) => item.saved).length;
+                      const annotatedCount = poolEvidence.filter((item) => item.annotations?.length).length;
                       const expanded = Boolean(expandedQueries[query.id]);
                       const canvasHeight = queryCanvasHeights[query.id] ?? 520;
                       const queryProposals = proposals.filter((proposal) => proposal.queryId === query.id);
@@ -1789,15 +1955,30 @@ export default function Home() {
                             </button>
                             <div className={`query-meta ${query.status === "idle" ? "muted" : ""}`}>
                               {query.status === "running" && <><span className="loading-dot" /> 正在检索来源可追溯命题…</>}
-                              {query.status === "complete" && <><span className="status-dot" /> 已完成 · {activeEvidence.length} 个先例 · {strategyCount} 种策略{savedCount ? ` · 收藏 ${savedCount}` : ""}</>}
+                              {query.status === "complete" && <><span className="status-dot" /> {sourceMode === "web" ? "联网探索" : "案例库"} · {sourceEvidence.length} 个先例 · {strategyCount} 种策略{savedCount ? ` · 收藏 ${savedCount}` : ""}</>}
                               {query.status === "idle" && "等待探索"}
+                            </div>
+
+                            <div className="query-source-toolbar">
+                              <span>检索来源</span>
+                              <div className="source-switch" role="group" aria-label="检索来源">
+                                <button className={sourceMode === "local" ? "active" : ""} onClick={() => switchQuerySource(topic.id, query.id, "local")}>案例库</button>
+                                <button className={sourceMode === "web" ? "active" : ""} onClick={() => switchQuerySource(topic.id, query.id, "web")}>联网探索</button>
+                              </div>
                             </div>
 
                             {expanded && activeEvidence.length > 0 && (
                               <div className="query-results-expanded">
+                                <div className="query-results-toolbar">
+                                  <span>{query.savedView ? `用户证据 · ${activeEvidence.length} 项` : `${sourceMode === "web" ? "联网证据" : "案例库"} · 当前 ${activeEvidence.length} 项 · 已浏览 ${(query.seenEvidenceIds ?? []).length} 项`}</span>
+                                  <div>
+                                    <button disabled={query.savedView || !sourceEvidence.length} onClick={() => showNextEvidenceBatch(query.id)}>换一批</button>
+                                    <button className={query.savedView ? "active" : ""} onClick={() => patchQuery(query.id, (item) => ({ ...item, savedView: !item.savedView }))}>♥ 已收藏 {savedCount}{annotatedCount ? ` · 批注 ${annotatedCount}` : ""}</button>
+                                  </div>
+                                </div>
                                 <div
-                                  className={`query-canvas-clip ${canvasHeight === 0 ? "show-all" : ""}`}
-                                  style={canvasHeight === 0 ? undefined : { height: `${canvasHeight}px` }}
+                                  className="query-canvas-clip"
+                                  style={{ height: `${canvasHeight}px` }}
                                 >
                                   <div className="query-canvas-grid">
                                     {activeEvidence.map((item) => (
@@ -1806,6 +1987,7 @@ export default function Home() {
                                         item={item}
                                         onOpen={() => setDetailSelection({ topicId: topic.id, queryId: query.id, evidenceId: item.id })}
                                         onToggle={(action) => toggleEvidence(topic.id, query.id, item.id, action)}
+                                        onCite={() => citeEvidence(topic.id, query.id, item)}
                                         onAddAnnotation={() => promptCaseAnnotation(query.id, item.id)}
                                         onToggleAnnotationDisplay={() => toggleAnnotationDisplay(query.id, item.id)}
                                         onDragStart={(event) => {
@@ -1822,25 +2004,23 @@ export default function Home() {
                                       />
                                     ))}
                                   </div>
-                                  {canvasHeight !== 0 && <button className="canvas-clipped-note" onClick={() => setQueryCanvasHeights((items) => ({ ...items, [query.id]: 0 }))}>显示全部案例</button>}
                                   <button
                                     className="query-canvas-resize"
                                     onPointerDown={(event) => startQueryCanvasResize(query.id, event)}
-                                    onDoubleClick={() => setQueryCanvasHeights((items) => ({ ...items, [query.id]: 0 }))}
-                                    aria-label="拖动调整子问题案例区域高度；双击显示全部"
-                                    title="拖动调整高度；双击显示全部"
+                                    aria-label="拖动调整子问题案例区域高度"
+                                    title="拖动调整高度"
                                   ><span /></button>
                                 </div>
                               </div>
                             )}
 
-                            {query.status === "complete" && activeEvidence.length === 0 && (
+                            {query.status === "complete" && sourceEvidence.length === 0 && (
                               <div className="empty-results">没有找到直接的来源可追溯命题。可以用更具体的建筑操作、设计意图或空间条件改写查询。</div>
                             )}
                             {queryProposals.map((proposal, index) => renderProposalCard(proposal, index === 0))}
                           </div>
                           <div className="row-actions">
-                            <button className="primary-action" onClick={() => runQuery(topic.id, query.id)}>{query.status === "complete" ? "重跑" : "运行"}</button>
+                            <button className="primary-action" onClick={() => runQuery(topic.id, query.id)}>{query.status === "complete" ? "重新检索" : "检索"}</button>
                             <button onClick={() => editQuery(query.id)}>编辑</button>
                             <button onClick={() => archiveQuery(query.id)}>归档</button>
                           </div>
@@ -1972,6 +2152,17 @@ export default function Home() {
         </div>
 
         <form className="composer" onSubmit={submitChat}>
+          {chatCitations.length > 0 && <div className="chat-citations" aria-label="正在引用的案例">
+            {chatCitations.map((citation) => <button
+              type="button"
+              className="citation-chip"
+              key={citation.id}
+              onClick={() => setDetailSelection({ topicId: citation.topicId, queryId: citation.queryId, evidenceId: citation.evidenceId })}
+            >
+              <span>{citation.project}{citation.selectedQuote ? " · 原文选段" : ""}</span>
+              <i onClick={(event) => { event.stopPropagation(); setChatCitations((items) => items.filter((item) => item.id !== citation.id)); }}>×</i>
+            </button>)}
+          </div>}
           <textarea value={message} onChange={(event) => setMessage(event.target.value)} placeholder="讨论设计意图，或明确修改探索计划……" aria-label="给设计伙伴发送消息" />
           <div className="composer-footer">
             <button type="button" className="attach-button" aria-label="Attach brief">＋</button>
@@ -2112,6 +2303,12 @@ export default function Home() {
             detailEvidence.query.id,
             detailEvidence.evidence.id,
             annotation,
+          )}
+          onCite={(selectedQuote) => citeEvidence(
+            detailEvidence.topic.id,
+            detailEvidence.query.id,
+            detailEvidence.evidence,
+            selectedQuote,
           )}
         />
       )}
