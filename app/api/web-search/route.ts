@@ -1,22 +1,38 @@
 import { NextRequest, NextResponse } from "next/server";
 
 const deepSeekEndpoint = "https://api.deepseek.com/chat/completions";
-const userAgent = "PrecedentStudio/1.0 (source-grounded architectural research demo)";
+const userAgent = "PrecedentStudio/1.1 (temporary source-grounded architectural research)";
 
-type SourcePage = { id: string; title: string; text: string; url: string; imageUrl?: string; provider: "gooood" | "Wikipedia" | "Web" };
+type Provider = "ArchDaily" | "gooood" | "Wikipedia" | "Web";
+type SourcePage = { id: string; title: string; text: string; url: string; imageUrl?: string; imageUrls?: string[]; provider: Provider; lexicalScore?: number };
+type SearchDimensions = { buildingTypes: string[]; contexts: string[]; operations: string[]; intentions: string[]; constraints: string[]; archdailyQueries: string[]; fallbackQueryEn: string };
 type WikiPage = { pageid: number; title: string; extract?: string; fullurl?: string; thumbnail?: { source?: string }; original?: { source?: string } };
+type ArchDailyImage = { url_large?: string; url_medium?: string; url_slideshow?: string };
+type ArchDailyHit = {
+  document_id?: string;
+  title?: string;
+  url?: string;
+  year?: string;
+  location?: string;
+  meta_description?: string;
+  categories?: { name?: string }[];
+  featured_images?: ArchDailyImage;
+  miniatures?: ArchDailyImage[];
+};
 
 const normalise = (value: string) => value.replace(/\s+/g, " ").trim();
-const decodeXml = (value: string) => value.replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'");
-const stripHtml = (value: string) => normalise(decodeXml(value).replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " "));
+const decodeEntities = (value: string) => value
+  .replace(/&#x([0-9a-f]+);/gi, (_, code) => String.fromCodePoint(Number.parseInt(code, 16)))
+  .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number.parseInt(code, 10)))
+  .replace(/&nbsp;|&#160;/gi, " ").replace(/&amp;/gi, "&").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'");
+const stripHtml = (value: string) => normalise(decodeEntities(value).replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " "));
 
 const isSafePublicUrl = (value: string) => {
   try {
     const url = new URL(value);
     const host = url.hostname.toLowerCase();
     return ["http:", "https:"].includes(url.protocol) && host !== "localhost" && host !== "0.0.0.0" && host !== "::1"
-      && !host.startsWith("127.") && !host.startsWith("10.") && !host.startsWith("192.168.") && !host.startsWith("169.254.")
-      && !/^172\.(1[6-9]|2\d|3[01])\./.test(host);
+      && !host.startsWith("127.") && !host.startsWith("10.") && !host.startsWith("192.168.") && !host.startsWith("169.254.") && !/^172\.(1[6-9]|2\d|3[01])\./.test(host);
   } catch { return false; }
 };
 
@@ -25,193 +41,225 @@ const isPlausibleArchitectureSource = (value: string) => {
     const parsed = new URL(value);
     const host = parsed.hostname.toLowerCase();
     if (/\/search(\/|$)/i.test(parsed.pathname)) return false;
-    const architectureSources = [
-      "archdaily.com", "dezeen.com", "designboom.com", "architizer.com", "landezine.com", "world-architects.com",
-      "divisare.com", "architectural-review.com", "architectmagazine.com", "archinect.com", "e-architect.com",
-      "metalocus.es", "aasarchitecture.com", "inhabitat.com", "wallpaper.com", "domusweb.it", "detail.de",
-      "design-milk.com", "architecturelab.net", "designboom.cn", "gooood.cn", "archiposition.com", "ikuku.cn",
-    ];
-    return architectureSources.some((allowed) => host === allowed || host.endsWith(`.${allowed}`));
+    return ["archdaily.cn", "archdaily.com", "dezeen.com", "designboom.com", "architizer.com", "landezine.com", "world-architects.com", "divisare.com", "architectural-review.com", "architectmagazine.com", "archinect.com", "e-architect.com", "metalocus.es", "gooood.cn", "archiposition.com", "ikuku.cn"]
+      .some((allowed) => host === allowed || host.endsWith(`.${allowed}`));
   } catch { return false; }
 };
 
-async function readPublicPage(rawUrl: string, title: string, id: string, description = "", provider: SourcePage["provider"] = "Web"): Promise<SourcePage | null> {
+function jsonLdArticleBody(html: string) {
+  const findBody = (value: unknown): string => {
+    if (!value || typeof value !== "object") return "";
+    if (Array.isArray(value)) return value.map(findBody).find(Boolean) ?? "";
+    const record = value as Record<string, unknown>;
+    if (typeof record.articleBody === "string") return record.articleBody;
+    return Object.values(record).map(findBody).find(Boolean) ?? "";
+  };
+  for (const match of html.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+    try {
+      const body = findBody(JSON.parse(decodeEntities(match[1])));
+      if (body.length > 300) return normalise(body);
+    } catch { /* ignore malformed JSON-LD */ }
+  }
+  return "";
+}
+
+function articleText(html: string) {
+  const structured = jsonLdArticleBody(html);
+  if (structured) return structured.slice(0, 14_000);
+  const cleaned = html.replace(/<(script|style|nav|header|footer|aside|form|svg|noscript)[^>]*>[\s\S]*?<\/\1>/gi, " ").replace(/<!--([\s\S]*?)-->/g, " ");
+  const article = cleaned.match(/<article\b[^>]*>([\s\S]*?)<\/article>/i)?.[1] ?? cleaned.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i)?.[1] ?? cleaned;
+  const lines = decodeEntities(article.replace(/<br\s*\/?>/gi, "\n").replace(/<\/(p|div|section|h[1-6]|li|blockquote)>/gi, "\n").replace(/<[^>]+>/g, " "))
+    .split(/\n+/).map(normalise).filter((line) => line.length > 18 && !/^(收藏|分享|阅读更多|广告|登录|注册|项目图片|新闻工作机会)/i.test(line));
+  return [...new Set(lines)].join("\n").slice(0, 14_000);
+}
+
+function pageImages(html: string, baseUrl: string) {
+  const candidates = [
+    ...[...html.matchAll(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)/gi)].map((match) => match[1]),
+    ...[...html.matchAll(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/gi)].map((match) => match[1]),
+    ...[...html.matchAll(/<img[^>]+(?:data-src|data-original|src)=["']([^"']+)/gi)].map((match) => match[1]),
+  ];
+  return [...new Set(candidates.flatMap((candidate) => {
+    try {
+      const url = new URL(decodeEntities(candidate), baseUrl).toString();
+      return /^https?:/i.test(url) && !/logo|avatar|icon|pixel|tracker/i.test(url) ? [url] : [];
+    } catch { return []; }
+  }))].slice(0, 12);
+}
+
+async function readPublicPage(rawUrl: string, title: string, id: string, description = "", provider: Provider = "Web"): Promise<SourcePage | null> {
   if (!title || !isSafePublicUrl(rawUrl) || !isPlausibleArchitectureSource(rawUrl)) return null;
   try {
-    const pageResponse = await fetch(rawUrl, { signal: AbortSignal.timeout(10_000), redirect: "follow", headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125 Safari/537.36", Accept: "text/html,application/xhtml+xml" } });
-    const contentType = pageResponse.headers.get("content-type") ?? "";
-    if (!pageResponse.ok || !contentType.includes("text/html")) throw new Error("Unreadable result");
-    const html = (await pageResponse.text()).slice(0, 600_000);
-    const text = stripHtml(html).slice(0, 5200);
-    if (text.length < 240) throw new Error("Insufficient text");
-    const pageTitle = stripHtml(
-      html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)/i)?.[1]
-        ?? html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]
-        ?? title,
-    ).replace(/\s*[|–-]\s*gooood.*$/i, "").trim() || title;
-    const rawImage = decodeXml(html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)/i)?.[1] ?? html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i)?.[1] ?? "");
-    let imageUrl = "";
-    try { if (rawImage) imageUrl = new URL(rawImage, pageResponse.url).toString(); } catch { /* optional image */ }
-    return { id, title: pageTitle, text, url: pageResponse.url, imageUrl, provider };
+    const response = await fetch(rawUrl, { signal: AbortSignal.timeout(12_000), redirect: "follow", headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126 Safari/537.36", Accept: "text/html,application/xhtml+xml" } });
+    if (!response.ok || !(response.headers.get("content-type") ?? "").includes("text/html")) throw new Error("Unreadable result");
+    const html = (await response.text()).slice(0, 1_500_000);
+    const text = articleText(html);
+    if (text.length < 280) throw new Error("Insufficient article text");
+    const pageTitle = stripHtml(html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)/i)?.[1] ?? html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? title)
+      .replace(/\s*[|–-]\s*(ArchDaily|gooood).*$/i, "").trim() || title;
+    const images = pageImages(html, response.url);
+    return { id, title: pageTitle, text, url: response.url, imageUrl: images[0] ?? "", imageUrls: images, provider };
   } catch {
-    if (description.length < 120) return null;
+    if (description.length < 160) return null;
     return { id, title, text: description, url: rawUrl, provider };
   }
+}
+
+async function archDailyPages(queries: string[], limit: number): Promise<SourcePage[]> {
+  const hits: (ArchDailyHit & { discoveryRank: number })[] = [];
+  for (const query of queries.slice(0, 4)) {
+    try {
+      // ArchDaily's Chinese search page is a client-side shell. Its public project
+      // endpoint returns the actual Chinese catalogue records and image metadata.
+      const endpoint = new URL("https://www.archdaily.com/search/api/v1/cn/projects");
+      endpoint.searchParams.set("q", query);
+      const response = await fetch(endpoint, {
+        signal: AbortSignal.timeout(18_000),
+        headers: { "User-Agent": userAgent, Accept: "application/json" },
+      });
+      if (!response.ok) continue;
+      const payload = await response.json() as { results?: ArchDailyHit[] };
+      hits.push(...(payload.results ?? []).map((hit, index) => ({ ...hit, discoveryRank: index })));
+    } catch { /* other dimensions and fallbacks remain available */ }
+  }
+
+  const uniqueHits = [...new Map(hits.flatMap((hit) => {
+    const url = String(hit.url ?? "").trim();
+    if (!url || !isSafePublicUrl(url)) return [];
+    return [[url.replace(/[?#].*$/, "").toLowerCase(), hit] as const];
+  })).values()];
+  const queryTerms = queries.join(" ").toLowerCase().split(/[\s，。、“”‘’：；！？,.!?;:()（）/]+/).filter((term) => term.length > 1);
+  const selected = uniqueHits.map((hit) => {
+    const searchable = `${hit.title ?? ""} ${hit.location ?? ""} ${hit.meta_description ?? ""} ${(hit.categories ?? []).map((item) => item.name).join(" ")}`.toLowerCase();
+    const discoveryScore = queryTerms.reduce((score, term) => score + (searchable.includes(term) ? 1 : 0), 0) - hit.discoveryRank * .015;
+    return { hit, discoveryScore };
+  }).sort((a, b) => b.discoveryScore - a.discoveryScore).slice(0, Math.max(limit * 2, 20));
+
+  const pages = await Promise.all(selected.map(async ({ hit }, index) => {
+    const url = String(hit.url ?? "").trim();
+    const apiImages = [hit.featured_images, ...(hit.miniatures ?? [])].flatMap((image) => [image?.url_large || image?.url_slideshow || image?.url_medium || ""]).filter(Boolean);
+    const id = `archdaily-${hit.document_id || index}-${Buffer.from(url).toString("base64url").slice(0, 12)}`;
+    const description = normalise(decodeEntities(String(hit.meta_description ?? "")));
+    const page = await readPublicPage(url, String(hit.title ?? "ArchDaily project"), id, description, "ArchDaily");
+    if (!page) return null;
+    const images = [...new Set([...apiImages, ...(page.imageUrls ?? [])])].slice(0, 12);
+    return { ...page, imageUrl: images[0] ?? page.imageUrl ?? "", imageUrls: images };
+  }));
+  return pages.filter((page): page is SourcePage => Boolean(page)).slice(0, limit);
 }
 
 async function goooodPages(searchText: string, limit: number): Promise<SourcePage[]> {
   const searchUrl = new URL("https://www.gooood.cn/search");
   searchUrl.searchParams.set("q", searchText);
-  const response = await fetch(searchUrl, { signal: AbortSignal.timeout(16_000), headers: { "User-Agent": "Mozilla/5.0" } });
-  if (!response.ok) throw new Error(`gooood returned ${response.status}`);
-  const html = await response.text();
-  const paths = [...html.matchAll(/href=["']([^"'?#]+\.htm)["']/gi)]
-    .map((match) => match[1])
-    .filter((path, index, all) => all.indexOf(path) === index)
-    .slice(0, limit * 2);
-  const pages = await Promise.all(paths.map((path, index) => {
+  const response = await fetch(searchUrl, { signal: AbortSignal.timeout(14_000), headers: { "User-Agent": userAgent } });
+  if (!response.ok) return [];
+  const paths = [...(await response.text()).matchAll(/href=["']([^"'?#]+\.htm)["']/gi)].map((match) => match[1]);
+  const pages = await Promise.all([...new Set(paths)].slice(0, limit).map((path, index) => {
     const url = new URL(path, "https://www.gooood.cn").toString();
-    const slugTitle = decodeURIComponent(path.split("/").pop()?.replace(/\.htm$/i, "").replace(/-/g, " ") ?? "gooood project");
-    return readPublicPage(url, slugTitle, `gooood-${index}-${Buffer.from(url).toString("base64url").slice(0, 16)}`, "", "gooood");
+    return readPublicPage(url, decodeURIComponent(path.split("/").pop()?.replace(/\.htm$/i, "").replace(/-/g, " ") ?? "gooood project"), `gooood-${index}-${Buffer.from(url).toString("base64url").slice(0, 16)}`, "", "gooood");
   }));
-  return pages.filter((page): page is SourcePage => Boolean(page)).slice(0, limit);
+  return pages.filter((page): page is SourcePage => Boolean(page));
 }
 
 async function wikipediaPages(searchText: string, limit: number): Promise<SourcePage[]> {
   const url = new URL("https://en.wikipedia.org/w/api.php");
-  Object.entries({ action: "query", generator: "search", gsrsearch: `${searchText} architecture building`, gsrnamespace: "0", gsrlimit: String(limit), prop: "extracts|pageimages|info", explaintext: "1", exchars: "5200", piprop: "thumbnail|original", pithumbsize: "1000", inprop: "url", format: "json", origin: "*" }).forEach(([key, value]) => url.searchParams.set(key, value));
+  Object.entries({ action: "query", generator: "search", gsrsearch: `${searchText} architecture building`, gsrnamespace: "0", gsrlimit: String(limit), prop: "extracts|pageimages|info", explaintext: "1", exchars: "7000", piprop: "thumbnail|original", pithumbsize: "1200", inprop: "url", format: "json", origin: "*" }).forEach(([key, value]) => url.searchParams.set(key, value));
   const response = await fetch(url, { signal: AbortSignal.timeout(12_000), headers: { "User-Agent": userAgent } });
-  if (!response.ok) throw new Error(`Wikipedia returned ${response.status}`);
+  if (!response.ok) return [];
   const payload = await response.json();
-  return (Object.values(payload.query?.pages ?? {}) as WikiPage[]).filter((page) => page.extract && page.extract.length > 240).slice(0, limit).map((page) => ({
-    id: `wiki-${page.pageid}`, title: page.title, text: page.extract!.slice(0, 5200), url: page.fullurl || `https://en.wikipedia.org/?curid=${page.pageid}`,
-    imageUrl: page.thumbnail?.source || page.original?.source || "", provider: "Wikipedia" as const,
+  return (Object.values(payload.query?.pages ?? {}) as WikiPage[]).filter((page) => page.extract && page.extract.length > 280).slice(0, limit).map((page) => ({
+    id: `wiki-${page.pageid}`, title: page.title, text: page.extract!.slice(0, 12_000), url: page.fullurl || `https://en.wikipedia.org/?curid=${page.pageid}`,
+    imageUrl: page.thumbnail?.source || page.original?.source || "", imageUrls: [page.thumbnail?.source || page.original?.source || ""].filter(Boolean), provider: "Wikipedia" as const,
   }));
 }
 
-async function duckDuckGoPages(searchText: string, limit: number): Promise<SourcePage[]> {
-  const searchUrl = new URL("https://lite.duckduckgo.com/lite/");
-  searchUrl.searchParams.set("q", `${searchText} architecture project design`);
-  const response = await fetch(searchUrl, { signal: AbortSignal.timeout(14_000), headers: { "User-Agent": "Mozilla/5.0" } });
-  if (!response.ok) throw new Error(`DuckDuckGo returned ${response.status}`);
-  const html = await response.text();
-  const matches = [...html.matchAll(/<a[^>]+href="([^"]+)"[^>]*class=['"]result-link['"][^>]*>([\s\S]*?)<\/a>/gi)].slice(0, limit * 3);
-  const pages = await Promise.all(matches.map(async (match, index) => {
-    const wrappedUrl = decodeXml(match[1]);
-    const title = stripHtml(match[2]);
-    let rawUrl = wrappedUrl;
-    try {
-      const parsed = new URL(wrappedUrl, "https://duckduckgo.com");
-      rawUrl = parsed.searchParams.get("uddg") || parsed.toString();
-    } catch { return null; }
-    return readPublicPage(rawUrl, title, `duck-${index}-${Buffer.from(rawUrl).toString("base64url").slice(0, 16)}`);
-  }));
-  return pages.filter((page): page is SourcePage => Boolean(page)).slice(0, limit);
-}
+const list = (value: unknown, max = 6) => Array.isArray(value) ? value.map((item) => String(item).trim()).filter(Boolean).slice(0, max) : [];
 
-async function bingPages(searchText: string, limit: number): Promise<SourcePage[]> {
-  const searchUrl = new URL("https://cn.bing.com/search");
-  searchUrl.searchParams.set("format", "rss");
-  searchUrl.searchParams.set("q", `${searchText} architecture project design`);
-  const response = await fetch(searchUrl, { signal: AbortSignal.timeout(14_000), headers: { "User-Agent": userAgent } });
-  if (!response.ok) throw new Error(`Bing returned ${response.status}`);
-  const xml = await response.text();
-  const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/gi)].slice(0, limit * 2);
-  const pages = await Promise.all(items.map(async (match, index): Promise<SourcePage | null> => {
-    const item = match[1];
-    const title = decodeXml(item.match(/<title>([\s\S]*?)<\/title>/i)?.[1] ?? "").trim();
-    const rawUrl = decodeXml(item.match(/<link>([\s\S]*?)<\/link>/i)?.[1] ?? "").trim();
-    const description = stripHtml(item.match(/<description>([\s\S]*?)<\/description>/i)?.[1] ?? "");
-    if (!title || !isSafePublicUrl(rawUrl)) return null;
-    return readPublicPage(rawUrl, title, `bing-${index}-${Buffer.from(rawUrl).toString("base64url").slice(0, 16)}`, description);
-  }));
-  return pages.filter((page): page is SourcePage => Boolean(page)).slice(0, limit);
-}
-
-async function deriveSearchTerms(apiKey: string, originalQuery: string, englishQuery: string) {
+async function deriveDimensions(apiKey: string, originalQuery: string, englishQuery: string): Promise<SearchDimensions> {
   try {
-    const response = await fetch(deepSeekEndpoint, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-      signal: AbortSignal.timeout(18_000),
-      body: JSON.stringify({
-        model: process.env.DEEPSEEK_MODEL ?? "deepseek-chat",
-        temperature: 0,
-        max_tokens: 180,
-        response_format: { type: "json_object" },
-        messages: [
-          { role: "system", content: "Convert an architectural exploration question into broad public web-search keywords. For goooodQueryZh choose EXACTLY 2 broad Chinese nouns: one building/program type and one site or spatial condition. Omit detailed strategies such as cantilever, setback, material, or performance because gooood requires broad terms. Example: 滨水 博物馆. For webQueryEn use 3-6 concise English terms and may retain a strategy. Do not answer the question. Return JSON only: {goooodQueryZh:string,webQueryEn:string}." },
-          { role: "user", content: JSON.stringify({ originalQuery, englishQuery }) },
-        ],
-      }),
-    });
-    if (!response.ok) throw new Error("Search term generation failed");
-    const payload = await response.json();
-    const parsed = JSON.parse(payload.choices?.[0]?.message?.content ?? "{}");
-    return {
-      zh: String(parsed.goooodQueryZh ?? originalQuery).trim().slice(0, 160),
-      en: String(parsed.webQueryEn ?? englishQuery).trim().slice(0, 180),
-    };
+    const response = await fetch(deepSeekEndpoint, { method: "POST", signal: AbortSignal.timeout(20_000), headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" }, body: JSON.stringify({
+      model: process.env.DEEPSEEK_MODEL ?? "deepseek-chat", temperature: 0, max_tokens: 520, response_format: { type: "json_object" },
+      messages: [
+        { role: "system", content: "Decompose an architectural precedent inquiry for public-source retrieval. Preserve every explicit constraint. Separate building/program types, site or spatial contexts, concrete architectural operations, documented intentions, and other constraints. Do not invent a hidden intention. Produce 2-4 concise Chinese ArchDaily search queries; each should combine different explicit dimensions instead of copying the whole sentence. Also produce one concise English fallback query. Return JSON only: {buildingTypes:string[],contexts:string[],operations:string[],intentions:string[],constraints:string[],archdailyQueries:string[],fallbackQueryEn:string}." },
+        { role: "user", content: JSON.stringify({ originalQuery, englishQuery }) },
+      ],
+    }) });
+    if (!response.ok) throw new Error("dimension generation failed");
+    const parsed = JSON.parse((await response.json()).choices?.[0]?.message?.content ?? "{}");
+    return { buildingTypes: list(parsed.buildingTypes), contexts: list(parsed.contexts), operations: list(parsed.operations), intentions: list(parsed.intentions), constraints: list(parsed.constraints), archdailyQueries: list(parsed.archdailyQueries, 4).length ? list(parsed.archdailyQueries, 4) : [originalQuery], fallbackQueryEn: String(parsed.fallbackQueryEn ?? englishQuery).trim().slice(0, 220) };
   } catch {
-    return { zh: originalQuery.slice(0, 160), en: englishQuery.slice(0, 180) };
+    return { buildingTypes: [], contexts: [], operations: [], intentions: [], constraints: [], archdailyQueries: [originalQuery], fallbackQueryEn: englishQuery };
   }
+}
+
+function pageScore(page: SourcePage, dimensions: SearchDimensions, originalQuery: string) {
+  const haystack = `${page.title} ${page.text}`.toLowerCase();
+  const groups = [dimensions.buildingTypes, dimensions.contexts, dimensions.operations, dimensions.intentions, dimensions.constraints];
+  const dimensionScore = groups.reduce((total, group, index) => total + group.reduce((sum, term) => sum + (haystack.includes(term.toLowerCase()) ? (index === 2 || index === 3 ? 3 : 2) : 0), 0), 0);
+  const terms = normalise(originalQuery).toLowerCase().split(/[\s，。、“”‘’：；！？,.!?;:()（）/]+/).filter((term) => term.length > 1);
+  return dimensionScore + terms.reduce((sum, term) => sum + (haystack.includes(term) ? .35 : 0), 0) + (page.provider === "ArchDaily" ? 2 : 0);
 }
 
 export async function POST(request: NextRequest) {
   const body = await request.json() as { query?: string; retrievalQueryEn?: string; limit?: number };
-  const searchText = (body.retrievalQueryEn || body.query || "").trim();
+  const originalQuery = String(body.query ?? "").trim();
+  const searchText = String(body.retrievalQueryEn || originalQuery).trim();
   if (!searchText) return NextResponse.json({ error: "Query is required" }, { status: 400 });
   const apiKey = process.env.DEEPSEEK_API_KEY;
   if (!apiKey) return NextResponse.json({ error: "Web evidence extraction is not configured" }, { status: 503 });
   const limit = Math.min(16, Math.max(8, Number(body.limit) || 12));
 
   try {
-    const searchTerms = await deriveSearchTerms(apiKey, String(body.query ?? searchText), searchText);
-    const settled = await Promise.allSettled([
-      goooodPages(searchTerms.zh, limit),
-      wikipediaPages(searchTerms.en, limit),
-      duckDuckGoPages(searchTerms.en, limit),
-      bingPages(searchTerms.en, limit),
-    ]);
-    const combined = settled.flatMap((result) => result.status === "fulfilled" ? result.value : []);
+    const dimensions = await deriveDimensions(apiKey, originalQuery || searchText, searchText);
+    let pages = await archDailyPages(dimensions.archdailyQueries, Math.max(limit, 12));
+    if (pages.length < limit) {
+      const fallback = await Promise.allSettled([
+        goooodPages([dimensions.buildingTypes[0], dimensions.contexts[0], dimensions.operations[0]].filter(Boolean).join(" ") || originalQuery, Math.ceil(limit / 2)),
+        wikipediaPages(dimensions.fallbackQueryEn, Math.ceil(limit / 2)),
+      ]);
+      pages.push(...fallback.flatMap((result) => result.status === "fulfilled" ? result.value : []));
+    }
     const seen = new Set<string>();
-    const pages = combined.filter((page) => {
-      const key = `${page.title.toLowerCase()}|${page.url.toLowerCase()}`;
+    pages = pages.filter((page) => {
+      const key = page.url.replace(/[?#].*$/, "").toLowerCase();
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
-    }).slice(0, limit);
-    if (!pages.length) {
-      const failures = settled.flatMap((result) => result.status === "rejected" ? [String(result.reason)] : []);
-      return NextResponse.json({ error: failures.join("; ") || "No readable public sources found", evidence: [], searched: 0 }, { status: 502 });
-    }
+    }).map((page) => ({ ...page, lexicalScore: pageScore(page, dimensions, originalQuery || searchText) })).sort((a, b) => (b.lexicalScore ?? 0) - (a.lexicalScore ?? 0)).slice(0, Math.max(limit, 12));
+    if (!pages.length) return NextResponse.json({ error: "No readable architectural sources found", evidence: [], searched: 0 }, { status: 502 });
 
-    const compactPages = pages.map(({ id, title, text, url, provider }) => ({ id, title, text, url, provider }));
-    const modelResponse = await fetch(deepSeekEndpoint, {
-      method: "POST", headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" }, signal: AbortSignal.timeout(40_000),
-      body: JSON.stringify({ model: process.env.DEEPSEEK_MODEL ?? "deepseek-chat", temperature: 0, max_tokens: 2600, response_format: { type: "json_object" }, messages: [
-        { role: "system", content: "Extract source-grounded architectural precedent evidence from supplied public source text for the user query. Return at most one proposition per page. If a page is a collection, identify the specific project supported by the selected quote. Strategy is a concrete architectural operation; intention is the design purpose explicitly supported by the quote. quote MUST be copied verbatim and contiguously from the supplied page text. Never use general knowledge or infer an unsupported intention. Skip pages without a useful supported architectural proposition. Return JSON only: {items:[{id:string,project:string,strategy:string,intention:string,quote:string}]}" },
-        { role: "user", content: JSON.stringify({ query: searchText, pages: compactPages }) },
-      ] }),
-    });
+    const compactPages = pages.map(({ id, title, text, url, provider, lexicalScore }) => ({ id, title, text: text.slice(0, 5000), url, provider, lexicalScore }));
+    const modelResponse = await fetch(deepSeekEndpoint, { method: "POST", signal: AbortSignal.timeout(45_000), headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" }, body: JSON.stringify({
+      model: process.env.DEEPSEEK_MODEL ?? "deepseek-chat", temperature: 0, max_tokens: 3200, response_format: { type: "json_object" },
+      messages: [
+        { role: "system", content: "Rank and extract source-grounded architectural precedent evidence for the full user inquiry. Evaluate every explicit dimension and do not average away a concrete operation or constraint. Return at most one proposition per page. Strategy is a concrete architectural operation. Intention is a design purpose explicitly supported by the same supplied text. quote must be copied verbatim and contiguously from the page. Skip collection pages, interviews without project evidence, navigation text, unrelated pages, and unsupported intentions. Give relevance 0-3 and concise matchedDimensions. Return JSON only: {items:[{id:string,project:string,strategy:string,intention:string,quote:string,relevance:number,matchedDimensions:string[]}]}" },
+        { role: "user", content: JSON.stringify({ fullQuery: originalQuery || searchText, dimensions, pages: compactPages }) },
+      ],
+    }) });
     if (!modelResponse.ok) throw new Error(`DeepSeek returned ${modelResponse.status}`);
-    const payload = await modelResponse.json();
-    const parsed = JSON.parse(payload.choices?.[0]?.message?.content ?? "{}");
+    const parsed = JSON.parse((await modelResponse.json()).choices?.[0]?.message?.content ?? "{}");
     const extracted = Array.isArray(parsed.items) ? parsed.items : [];
     const byId = new Map(pages.map((page) => [page.id, page]));
+    const projectSeen = new Set<string>();
     const capturedAt = new Date().toISOString();
-    const evidence = extracted.flatMap((entry: { id?: unknown; project?: unknown; strategy?: unknown; intention?: unknown; quote?: unknown }, index: number) => {
+    const evidence = extracted.flatMap((entry: Record<string, unknown>, index: number) => {
       const page = byId.get(String(entry.id ?? ""));
       const strategy = String(entry.strategy ?? "").trim();
       const intention = String(entry.intention ?? "").trim();
       const quote = String(entry.quote ?? "").trim();
-      if (!page || !strategy || !intention || !quote || !normalise(page.text).includes(normalise(quote))) return [];
+      const relevance = Number(entry.relevance ?? 0);
+      if (!page || relevance < 2 || !strategy || !intention || !quote || !normalise(page.text).includes(normalise(quote))) return [];
       const project = String(entry.project ?? "").trim() || page.title;
+      const projectKey = project.toLowerCase().replace(/\s+/g, " ");
+      if (projectSeen.has(projectKey)) return [];
+      projectSeen.add(projectKey);
       return [{ id: `WEB_${page.id}_${index}`, projectId: `WEB_${page.id}`, project, family: "Online precedent", region: "", year: "", strategy, target: "", intention, condition: "", quote,
-        sourceUrl: page.url, imageUrl: page.imageUrl || "", imageUrls: page.imageUrl ? [page.imageUrl] : [], imageDescriptionUrl: page.url, imageLicense: "See source page", imageArtist: "", fullText: page.text,
-        sourceKind: "web", sourceProvider: page.provider, capturedAt, verificationStatus: "machine_verified" }];
-    });
-    return NextResponse.json({ evidence, searched: pages.length, verified: evidence.length, providers: [...new Set(pages.map((page) => page.provider))], searchTerms });
+        sourceUrl: page.url, imageUrl: page.imageUrl || "", imageUrls: page.imageUrls ?? (page.imageUrl ? [page.imageUrl] : []), imageDescriptionUrl: page.url,
+        imageLicense: "See source page", imageArtist: "", fullText: page.text, sourceKind: "web", sourceProvider: page.provider, capturedAt,
+        verificationStatus: "machine_verified", relevance, matchedDimensions: list(entry.matchedDimensions, 8) }];
+    }).sort((a, b) => b.relevance - a.relevance).slice(0, limit);
+
+    return NextResponse.json({ evidence, searched: pages.length, verified: evidence.length, providers: [...new Set(pages.map((page) => page.provider))], dimensions });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "Web search failed", evidence: [] }, { status: 502 });
   }

@@ -11,6 +11,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 
 type CorpusItem = {
   id: string;
@@ -96,6 +97,7 @@ type ChatMessage = {
   text: string;
   fresh?: boolean;
   commandBundleId?: string;
+  citations?: EvidenceCitation[];
 };
 
 type ProjectDetail = {
@@ -416,7 +418,13 @@ function EvidenceDetailModal({
     const quote = range.toString().trim();
     if (!quote) return;
     const rect = range.getBoundingClientRect();
-    setSelection({ start, end, quote, x: rect.left + rect.width / 2, y: Math.max(18, rect.top) });
+    setSelection({
+      start,
+      end,
+      quote,
+      x: clamp(rect.left + rect.width / 2, 108, window.innerWidth - 108),
+      y: Math.max(64, rect.top),
+    });
   };
 
   useEffect(() => {
@@ -428,6 +436,16 @@ function EvidenceDetailModal({
       document.removeEventListener("keyup", updateSelection);
     };
   });
+
+  useEffect(() => {
+    const clearFloatingSelection = () => setSelection(null);
+    window.addEventListener("resize", clearFloatingSelection);
+    document.addEventListener("scroll", clearFloatingSelection, true);
+    return () => {
+      window.removeEventListener("resize", clearFloatingSelection);
+      document.removeEventListener("scroll", clearFloatingSelection, true);
+    };
+  }, []);
 
   const commitSourceAnnotation = () => {
     if (!selection || !sourceText) return;
@@ -526,10 +544,10 @@ function EvidenceDetailModal({
           <a className="detail-source-link" href={item.sourceUrl} target="_blank" rel="noreferrer">查看原始来源 ↗</a>
         </div>
       </section>
-      {selection && <div className="selection-action-tool" style={{ left: selection.x, top: selection.y }} onMouseDown={(event) => event.preventDefault()}>
+      {selection && createPortal(<div className="selection-action-tool" style={{ left: selection.x, top: selection.y }} onMouseDown={(event) => event.preventDefault()}>
         <button onClick={commitSourceAnnotation}>添加批注</button>
         <button onClick={() => { onCite(selection.quote); window.getSelection()?.removeAllRanges(); setSelection(null); }}>引用到对话</button>
-      </div>}
+      </div>, document.body)}
     </div>
   );
 }
@@ -857,7 +875,7 @@ export default function Home() {
       proposals,
       dismissedSuggestions,
       decisions,
-      messages: messages.map((entry) => ({ id: entry.id, role: entry.role, text: entry.text, commandBundleId: entry.commandBundleId })),
+      messages: messages.map((entry) => ({ id: entry.id, role: entry.role, text: entry.text, commandBundleId: entry.commandBundleId, citations: entry.citations })),
       commandBundles,
     }));
   }, [archivedTopics, commandBundles, decisions, dismissedSuggestions, messages, project, proposals, stateReady, topics]);
@@ -1009,7 +1027,7 @@ export default function Home() {
   const startQueryCanvasResize = (queryId: string, event: ReactPointerEvent<HTMLButtonElement>) => {
     event.preventDefault();
     event.stopPropagation();
-    const canvas = event.currentTarget.closest(".query-canvas-clip") as HTMLElement | null;
+    const canvas = event.currentTarget.closest(".query-canvas-shell") as HTMLElement | null;
     if (!canvas) return;
     const startY = event.clientY;
     const initialHeight = canvas.getBoundingClientRect().height;
@@ -1063,6 +1081,7 @@ export default function Home() {
     if (!topic || !query || query.status === "running") return;
 
     const sourceMode = forcedMode ?? query.sourceMode ?? "local";
+    const shouldAutoExpand = !query.evidence.some((item) => evidenceSource(item) === sourceMode);
 
     setProposals((items) => items.filter((proposal) => proposal.queryId !== queryId));
     evidencePlannerVersions.current.set(queryId, (evidencePlannerVersions.current.get(queryId) ?? 0) + 1);
@@ -1125,8 +1144,10 @@ export default function Home() {
       seenEvidenceIds: firstBatch.map((entry) => entry.id),
       savedView: false,
     }));
-    setExpandedQueries((items) => ({ ...items, [queryId]: true }));
-    setQueryCanvasHeights((items) => ({ ...items, [queryId]: items[queryId] ?? 520 }));
+    if (shouldAutoExpand) {
+      setExpandedQueries((items) => ({ ...items, [queryId]: true }));
+      setQueryCanvasHeights((items) => ({ ...items, [queryId]: items[queryId] ?? 520 }));
+    }
     recordDecision("query_run", `${topic.name}: ${query.text}`);
     if (firstBatch.length) requestEvidenceAssessment(topic, { ...query, retrievalTextEn, evidence: firstBatch }, firstBatch);
   };
@@ -1620,7 +1641,7 @@ export default function Home() {
     const text = message.trim();
     if (!text || chatBusy) return;
     const cited = [...chatCitations];
-    setMessages((items) => [...items, { id: makeId("message"), role: "user", text }]);
+    setMessages((items) => [...items, { id: makeId("message"), role: "user", text, citations: cited }]);
     setMessage("");
     setChatCitations([]);
     setChatBusy(true);
@@ -1633,7 +1654,7 @@ export default function Home() {
         body: JSON.stringify({
           message: text,
           projectBrief: project?.brief ?? "",
-          history: messages.slice(-12).map((entry) => ({ role: entry.role, text: entry.text })),
+          history: messages.slice(-12).map((entry) => ({ role: entry.role, text: entry.text, referencedEvidence: entry.citations ?? [] })),
           topics: topics.map((topic) => ({
             id: topic.id,
             name: topic.name,
@@ -1743,7 +1764,7 @@ export default function Home() {
       proposals,
       dismissedSuggestions,
       decisions,
-      messages: messages.map(({ id, role, text, commandBundleId }) => ({ id, role, text, commandBundleId })),
+      messages: messages.map(({ id, role, text, commandBundleId, citations }) => ({ id, role, text, commandBundleId, citations })),
       commandBundles,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
@@ -1976,11 +1997,9 @@ export default function Home() {
                                     <button className={query.savedView ? "active" : ""} onClick={() => patchQuery(query.id, (item) => ({ ...item, savedView: !item.savedView }))}>♥ 已收藏 {savedCount}{annotatedCount ? ` · 批注 ${annotatedCount}` : ""}</button>
                                   </div>
                                 </div>
-                                <div
-                                  className="query-canvas-clip"
-                                  style={{ height: `${canvasHeight}px` }}
-                                >
-                                  <div className="query-canvas-grid">
+                                <div className="query-canvas-shell" style={{ height: `${canvasHeight}px` }}>
+                                  <div className="query-canvas-clip">
+                                    <div className="query-canvas-grid">
                                     {activeEvidence.map((item) => (
                                       <EvidenceCard
                                         key={item.id}
@@ -2003,6 +2022,7 @@ export default function Home() {
                                         }}
                                       />
                                     ))}
+                                    </div>
                                   </div>
                                   <button
                                     className="query-canvas-resize"
@@ -2101,6 +2121,19 @@ export default function Home() {
                   <div className={`message ${item.role === "user" ? "user-message" : "ai-message"} ${item.fresh ? "message-enter" : ""}`}>
                     {item.role === "assistant" && <span className="message-author">AI</span>}
                     {item.role === "assistant" ? <ProgressiveMarkdownMessage text={item.text} animate={item.fresh} /> : item.text}
+                    {item.role === "user" && item.citations && item.citations.length > 0 && (
+                      <div className="sent-citations" aria-label="本轮引用的案例">
+                        {item.citations.map((citation) => (
+                          <button
+                            type="button"
+                            key={citation.id}
+                            onClick={() => setDetailSelection({ topicId: citation.topicId, queryId: citation.queryId, evidenceId: citation.evidenceId })}
+                          >
+                            ↗ {citation.project}{citation.selectedQuote ? " · 原文选段" : ""}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                   {bundle && (
                     <section className={`command-bundle command-bundle-${bundle.status}`} aria-label="待执行的工作区更新">
