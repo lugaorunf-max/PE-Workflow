@@ -125,6 +125,28 @@ type EvidenceCitation = {
   quote: string;
   sourceUrl: string;
   selectedQuote?: string;
+  documentId: string;
+};
+
+type EvidenceDocument = {
+  documentId: string;
+  snapshotVersion: string;
+  evidenceId: string;
+  projectId: string;
+  project: string;
+  topicId: string;
+  topic: string;
+  queryId: string;
+  query: string;
+  strategy: string;
+  intention: string;
+  quote: string;
+  sourceUrl: string;
+  sourceKind: "local" | "web";
+  capturedAt?: string;
+  fullText: string;
+  images: Array<{ url: string; description?: string; license?: string; artist?: string }>;
+  annotations: EvidenceAnnotation[];
 };
 
 type ProjectState = { title: string; brief: string; summary: string };
@@ -961,11 +983,47 @@ export default function Home() {
     return topic && query && evidence ? { topic, query, evidence } : null;
   }, [detailSelection, topics]);
 
+  const evidenceDocument = (topicId: string, queryId: string, item: Evidence): EvidenceDocument => {
+    const topic = topics.find((entry) => entry.id === topicId);
+    const query = topic?.queries.find((entry) => entry.id === queryId);
+    const cachedDetail = projectDetailCache.get(item.projectId);
+    const snapshotVersion = item.capturedAt || (item.sourceKind === "web" ? "web-current" : "curated-v1");
+    return {
+      documentId: `${item.sourceKind ?? "local"}:${item.projectId}:${snapshotVersion}`,
+      snapshotVersion,
+      evidenceId: item.id,
+      projectId: item.projectId,
+      project: item.project,
+      topicId,
+      topic: topic?.name ?? "",
+      queryId,
+      query: query?.text ?? "",
+      strategy: item.strategyZh || item.strategy,
+      intention: item.intentionZh || item.intention,
+      quote: item.quote,
+      sourceUrl: item.sourceUrl,
+      sourceKind: item.sourceKind ?? "local",
+      capturedAt: item.capturedAt,
+      fullText: cachedDetail?.fullText || item.fullText || item.quote,
+      images: [
+        ...(cachedDetail?.images ?? []),
+        ...[item.imageUrl, ...(item.imageUrls ?? [])].filter(Boolean).map((url) => ({
+          url,
+          description: "",
+          license: item.imageLicense,
+          artist: item.imageArtist,
+        })),
+      ].filter((image, index, images) => images.findIndex((candidate) => candidate.url === image.url) === index),
+      annotations: item.annotations ?? [],
+    };
+  };
+
   const recordDecision = (type: string, detail: string) => {
     setDecisions((items) => [...items, { id: makeId("decision"), type, detail, createdAt: Date.now() }].slice(-40));
   };
 
   const citeEvidence = (topicId: string, queryId: string, item: Evidence, selectedQuote?: string) => {
+    const document = evidenceDocument(topicId, queryId, item);
     const citation: EvidenceCitation = {
       id: makeId("citation"),
       topicId,
@@ -977,6 +1035,7 @@ export default function Home() {
       quote: item.quote,
       sourceUrl: item.sourceUrl,
       selectedQuote,
+      documentId: document.documentId,
     };
     setChatCitations((items) => {
       const withoutDuplicate = items.filter((entry) => !(
@@ -1648,6 +1707,17 @@ export default function Home() {
     chatPinnedToBottom.current = true;
 
     try {
+      const referencedIds = new Set([
+        ...cited.map((citation) => citation.evidenceId),
+        ...messages.slice(-12).flatMap((entry) => (entry.citations ?? []).map((citation) => citation.evidenceId)),
+        ...(detailEvidence ? [detailEvidence.evidence.id] : []),
+      ]);
+      const evidenceDocuments = topics.flatMap((topic) => topic.queries.flatMap((query) => query.evidence
+        .filter((item) => referencedIds.has(item.id))
+        .map((item) => evidenceDocument(topic.id, query.id, item))));
+      const activeEvidenceDocumentId = detailEvidence
+        ? evidenceDocument(detailEvidence.topic.id, detailEvidence.query.id, detailEvidence.evidence).documentId
+        : undefined;
       const response = await fetch("/api/planner", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1680,6 +1750,8 @@ export default function Home() {
           dismissedSuggestions,
           decisions: decisions.slice(-16),
           referencedEvidence: cited,
+          evidenceDocuments,
+          activeEvidenceDocumentId,
         }),
       });
       const plan = await response.json();

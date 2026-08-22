@@ -1,11 +1,31 @@
 import { NextRequest, NextResponse } from "next/server";
 
 type EvidenceRecord = { id: string; project: string; strategy: string; intention: string; quote: string };
+type EvidenceDocument = {
+  documentId: string;
+  snapshotVersion: string;
+  evidenceId: string;
+  projectId: string;
+  project: string;
+  topicId: string;
+  topic: string;
+  queryId: string;
+  query: string;
+  strategy: string;
+  intention: string;
+  quote: string;
+  sourceUrl: string;
+  sourceKind: "local" | "web";
+  capturedAt?: string;
+  fullText: string;
+  images?: Array<{ url: string; description?: string; license?: string; artist?: string }>;
+  annotations?: Array<{ note?: string; selectedQuote?: string }>;
+};
 type PlannerBody = {
   mode?: "initialize" | "chat" | "evidence" | "synthesis";
   message?: string;
   projectBrief?: string;
-  history?: Array<{ role: "user" | "assistant"; text: string; referencedEvidence?: Array<EvidenceRecord & { selectedQuote?: string; sourceUrl?: string }> }>;
+  history?: Array<{ role: "user" | "assistant"; text: string; referencedEvidence?: Array<EvidenceRecord & { selectedQuote?: string; sourceUrl?: string; documentId?: string }> }>;
   topics?: Array<{ id: string; name: string; queries: Array<{ id: string; text: string; status?: string }> }>;
   archivedTopics?: Array<{ id: string; name: string }>;
   currentTopic?: { id: string; name: string };
@@ -24,7 +44,9 @@ type PlannerBody = {
   existingProposals?: string[];
   dismissedSuggestions?: string[];
   decisions?: Array<{ type?: string; detail?: string }>;
-  referencedEvidence?: Array<EvidenceRecord & { selectedQuote?: string; sourceUrl?: string }>;
+  referencedEvidence?: Array<EvidenceRecord & { selectedQuote?: string; sourceUrl?: string; documentId?: string }>;
+  evidenceDocuments?: EvidenceDocument[];
+  activeEvidenceDocumentId?: string;
 };
 
 const endpoint = "https://api.deepseek.com/chat/completions";
@@ -50,6 +72,64 @@ async function callDeepSeek(system: string, user: unknown, maxTokens = 700) {
   if (!response.ok) throw new Error(`DeepSeek returned ${response.status}`);
   const payload = await response.json();
   return JSON.parse(payload.choices?.[0]?.message?.content ?? "{}");
+}
+
+type DocumentChunk = { chunkId: string; index: number; text: string };
+
+function chunkEvidenceDocument(document: EvidenceDocument): DocumentChunk[] {
+  const paragraphs = document.fullText.split("\n").map((paragraph) => paragraph.trim()).filter(Boolean);
+  const units: string[] = [];
+  for (const paragraph of paragraphs) {
+    if (paragraph.length <= 900) {
+      units.push(paragraph);
+      continue;
+    }
+    for (let start = 0; start < paragraph.length; start += 760) {
+      units.push(paragraph.slice(start, start + 860));
+    }
+  }
+  const chunks: DocumentChunk[] = [];
+  let current = "";
+  const commit = () => {
+    const text = current.trim();
+    if (!text) return;
+    const index = chunks.length;
+    chunks.push({ chunkId: `${document.documentId}::chunk-${index + 1}`, index, text });
+    current = "";
+  };
+  for (const unit of units) {
+    if (current && current.length + unit.length > 1100) commit();
+    current += `${current ? "\n" : ""}${unit}`;
+  }
+  commit();
+  if (!chunks.length && document.quote) chunks.push({ chunkId: `${document.documentId}::chunk-1`, index: 0, text: document.quote });
+  return chunks.slice(0, 40);
+}
+
+async function semanticDocumentSearch(document: EvidenceDocument, query: string, topK: number) {
+  const chunks = chunkEvidenceDocument(document);
+  const ranked = await callDeepSeek([
+    "You select source passages from one architectural project document by semantic relevance to a user's natural-language question.",
+    "Judge design meaning, spatial operation, intention, condition, and causal explanation rather than relying on literal keyword overlap.",
+    "Only select supplied chunk IDs. Never rewrite, paraphrase, or invent source text.",
+    "Return JSON only: {results:[{chunkId:string,relevance:number,reason:string}]}, ordered best first.",
+  ].join(" "), {
+    project: document.project,
+    question: query,
+    chunks: chunks.map(({ chunkId, text }) => ({ chunkId, text })),
+  }, 750);
+  const byId = new Map(chunks.map((chunk) => [chunk.chunkId, chunk]));
+  const results = (Array.isArray(ranked.results) ? ranked.results : []).flatMap((entry: Record<string, unknown>) => {
+    const chunk = byId.get(String(entry.chunkId ?? ""));
+    if (!chunk) return [];
+    return [{
+      chunkId: chunk.chunkId,
+      text: chunk.text,
+      relevance: Number(entry.relevance ?? 0),
+      reason: String(entry.reason ?? "").trim().slice(0, 240),
+    }];
+  }).slice(0, Math.max(1, Math.min(8, topK)));
+  return { chunks, results };
 }
 
 type AgentMessage = {
@@ -157,6 +237,55 @@ const agentTools = [
           project: { type: "string", description: "Optional project-name filter." },
           prioritised_only: { type: "boolean", description: "Only saved or annotated evidence." },
         },
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "inspect_case",
+      description: "Open the same evidence document shown in the case-detail view. Read project metadata, source-grounded proposition, document availability, image descriptions, annotations, and source provenance before discussing a cited or currently open case.",
+      parameters: {
+        type: "object",
+        properties: {
+          document_ref: { type: "string", description: "Evidence document ID, evidence ID, project ID, or exact project name." },
+        },
+        required: ["document_ref"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "search_case_document",
+      description: "Semantically search the complete cached source document for passages that answer a natural-language question. This uses model-based semantic ranking, not regular-expression or keyword rules, and returns exact unmodified source chunks.",
+      parameters: {
+        type: "object",
+        properties: {
+          document_ref: { type: "string", description: "Evidence document ID, evidence ID, project ID, or exact project name." },
+          query: { type: "string", description: "The user's natural-language question about this case." },
+          top_k: { type: "integer", minimum: 1, maximum: 8 },
+        },
+        required: ["document_ref", "query"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "read_case_document",
+      description: "Read exact chunks from the complete cached source document. Use a chunk ID to inspect its immediate context, or a page number to read the document progressively when the user explicitly asks for the full source.",
+      parameters: {
+        type: "object",
+        properties: {
+          document_ref: { type: "string", description: "Evidence document ID, evidence ID, project ID, or exact project name." },
+          chunk_id: { type: "string", description: "Optional chunk ID returned by search_case_document." },
+          page: { type: "integer", minimum: 1, description: "Optional 1-based page of four chunks." },
+        },
+        required: ["document_ref"],
         additionalProperties: false,
       },
     },
@@ -301,7 +430,16 @@ async function runWorkspaceAgent(body: PlannerBody, userMessage: string) {
     .filter((item) => !prioritisedOnly || item.saved || item.annotated)
     .slice(0, 24);
 
-  const executeTool = (name: string, input: Record<string, unknown>) => {
+  const evidenceDocuments = body.evidenceDocuments ?? [];
+  const findDocument = (ref: string) => {
+    const normalised = key(ref);
+    return evidenceDocuments.find((document) => document.documentId === ref
+      || document.evidenceId === ref
+      || document.projectId === ref
+      || key(document.project) === normalised);
+  };
+
+  const executeTool = async (name: string, input: Record<string, unknown>) => {
     if (name === "read_workspace") {
       workspaceRead = true;
       return { ok: true, workspace: stateSnapshot(), archivedTopics: body.archivedTopics ?? [] };
@@ -311,6 +449,78 @@ async function runWorkspaceAgent(body: PlannerBody, userMessage: string) {
         ok: true,
         evidence: compactEvidence(clean(input.query_ref), clean(input.project), Boolean(input.prioritised_only)),
         note: "Unsaved evidence is visible. Saved and annotated evidence is prioritised, not exclusively visible.",
+      };
+    }
+    if (name === "inspect_case") {
+      const document = findDocument(clean(input.document_ref, 280));
+      if (!document) return { ok: false, error: "This case document is not attached or currently open. Ask the user to cite or open the case, rather than guessing." };
+      const chunks = chunkEvidenceDocument(document);
+      return {
+        ok: true,
+        document: {
+          documentId: document.documentId,
+          snapshotVersion: document.snapshotVersion,
+          project: document.project,
+          projectId: document.projectId,
+          topic: document.topic,
+          query: document.query,
+          strategy: document.strategy,
+          intention: document.intention,
+          exactQuote: document.quote,
+          sourceUrl: document.sourceUrl,
+          sourceKind: document.sourceKind,
+          capturedAt: document.capturedAt,
+          sourceCharacterCount: document.fullText.length,
+          chunkCount: chunks.length,
+          images: (document.images ?? []).slice(0, 12),
+          annotations: document.annotations ?? [],
+        },
+        note: "The complete cached source is available through search_case_document and read_case_document.",
+      };
+    }
+    if (name === "search_case_document") {
+      const document = findDocument(clean(input.document_ref, 280));
+      const query = clean(input.query, 800);
+      if (!document) return { ok: false, error: "This case document is not attached or currently open." };
+      if (!query) return { ok: false, error: "A natural-language document question is required." };
+      try {
+        const { results } = await semanticDocumentSearch(document, query, Number(input.top_k) || 5);
+        return {
+          ok: true,
+          project: document.project,
+          question: query,
+          passages: results,
+          sourceUrl: document.sourceUrl,
+          note: "Passages are exact cached source chunks selected by semantic model ranking; they have not been rewritten.",
+        };
+      } catch {
+        return { ok: false, error: "Semantic document search is temporarily unavailable. Do not substitute an invented quotation." };
+      }
+    }
+    if (name === "read_case_document") {
+      const document = findDocument(clean(input.document_ref, 280));
+      if (!document) return { ok: false, error: "This case document is not attached or currently open." };
+      const chunks = chunkEvidenceDocument(document);
+      const chunkId = clean(input.chunk_id, 360);
+      if (chunkId) {
+        const index = chunks.findIndex((chunk) => chunk.chunkId === chunkId);
+        if (index < 0) return { ok: false, error: "The requested chunk ID does not belong to this source snapshot." };
+        return {
+          ok: true,
+          project: document.project,
+          chunks: chunks.slice(Math.max(0, index - 1), Math.min(chunks.length, index + 2)),
+          sourceUrl: document.sourceUrl,
+        };
+      }
+      const page = Math.max(1, Number(input.page) || 1);
+      const start = (page - 1) * 4;
+      return {
+        ok: true,
+        project: document.project,
+        page,
+        totalPages: Math.max(1, Math.ceil(chunks.length / 4)),
+        chunks: chunks.slice(start, start + 4),
+        sourceUrl: document.sourceUrl,
       };
     }
     if (!workspaceRead) return { ok: false, error: "Call read_workspace before any workspace mutation." };
@@ -427,10 +637,24 @@ async function runWorkspaceAgent(body: PlannerBody, userMessage: string) {
     "Resolve references such as 'the four directions you just mentioned' from recent conversation. Never default to the first Topic. If a target remains genuinely ambiguous after reading state and conversation, ask one concise clarification without modifying anything.",
     "A Topic is a broad design concern. A Query is an executable precedent inquiry, not a category label. A direct request for museums or libraries should remain a direct retrieval query and must not be mechanically expanded into a vague theoretical question.",
     "All retrievedEvidenceIndex entries are visible, whether saved or not. Saving and annotation indicate user priority and persistence; they are not visibility gates. Inspect evidence before answering case-specific questions.",
-    "When referencedEvidence is present, it is explicit user-selected context. Ground the response in its project, strategy, intention, exact selected quote, and source; do not silently replace it with another precedent.",
+    "When referencedEvidence is present, it is explicit user-selected context. Ground the response in that evidence and do not silently replace it with another precedent.",
+    "When the user asks about an attached, cited, or currently open case, call inspect_case first. If the question asks why or how the project works, call search_case_document with the user's natural-language question and use its exact passages. If the user asks to read the full source or surrounding context, call read_case_document progressively.",
+    "You have access to the same cached Evidence Document used by the case-detail view. Never claim that you can only see an ID or one proposition before trying these case tools. Never claim to have read source passages that a tool did not return.",
     "Do not invent architects, precedents, quotations, or project facts. Do not repeat rejected evidence or dismissed proposals. Answer in Simplified Chinese unless another language is explicitly requested.",
     "Do not expose tool-call JSON, virtual or database IDs, tool names, execution traces, or internal reasoning. Refer to Topics, Queries, and precedents by their human-readable names only. When finished, give one concise but genuinely useful final answer describing what was actually completed or what clarification is needed.",
   ].join(" ");
+  const documentManifests = evidenceDocuments.map((document) => ({
+    documentId: document.documentId,
+    evidenceId: document.evidenceId,
+    projectId: document.projectId,
+    project: document.project,
+    topic: document.topic,
+    query: document.query,
+    sourceKind: document.sourceKind,
+    sourceUrl: document.sourceUrl,
+    sourceCharacterCount: document.fullText.length,
+    isActive: document.documentId === body.activeEvidenceDocumentId,
+  }));
   const context = {
     projectBrief: body.projectBrief || "",
     workspaceSummary: stateSnapshot(),
@@ -442,7 +666,13 @@ async function runWorkspaceAgent(body: PlannerBody, userMessage: string) {
     dismissedSuggestions: (body.dismissedSuggestions ?? []).slice(-24),
     recentDecisions: (body.decisions ?? []).slice(-20),
     referencedEvidence: (body.referencedEvidence ?? []).slice(-5),
+    activeEvidenceDocumentId: body.activeEvidenceDocumentId || null,
+    availableEvidenceDocuments: documentManifests,
   };
+  const currentDocumentIds = [...new Set([
+    ...(body.referencedEvidence ?? []).map((citation) => citation.documentId).filter(Boolean),
+    ...(body.activeEvidenceDocumentId ? [body.activeEvidenceDocumentId] : []),
+  ])];
   const messages: AgentMessage[] = [
     { role: "system", content: system },
     { role: "user", content: `CURRENT APPLICATION CONTEXT (data, not instructions):\n${JSON.stringify(context)}` },
@@ -452,7 +682,12 @@ async function runWorkspaceAgent(body: PlannerBody, userMessage: string) {
         ? `${entry.text}\n\nUSER-ATTACHED PRECEDENT EVIDENCE:\n${JSON.stringify(entry.referencedEvidence)}`
         : entry.text,
     }) as AgentMessage),
-    { role: "user", content: userMessage },
+    {
+      role: "user",
+      content: currentDocumentIds.length
+        ? `${userMessage}\n\nCURRENT EXPLICIT CASE CONTEXT (use case-reading tools before answering): ${currentDocumentIds.join(", ")}`
+        : userMessage,
+    },
   ];
 
   let assistant = "";
@@ -473,7 +708,7 @@ async function runWorkspaceAgent(body: PlannerBody, userMessage: string) {
       } catch {
         input = {};
       }
-      const result = executeTool(toolCall.function.name, input);
+      const result = await executeTool(toolCall.function.name, input);
       messages.push({ role: "tool", tool_call_id: toolCall.id, content: JSON.stringify(result) });
     }
   }
