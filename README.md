@@ -6,11 +6,7 @@ Precedent Studio 把任务书、探索问题、案例证据与设计笔记留在
 
 <p align="center">
   <a href="#本地运行"><strong>▶ 本地运行</strong></a>
-</p>
 
-<p align="center">
-  <img src="docs/images/workspace-overview.png" alt="Precedent Studio 的 Workspace 与 Design Partner Chat 双栏界面" width="100%" />
-</p>
 
 ## 使用流程
 
