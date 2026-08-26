@@ -1,766 +1,54 @@
 "use client";
 
+/* eslint-disable @next/next/no-img-element -- report images are dynamic corpus and web evidence URLs */
+
 import {
   CSSProperties,
-  DragEvent as ReactDragEvent,
   FormEvent,
   PointerEvent as ReactPointerEvent,
-  ReactNode,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import { createPortal } from "react-dom";
+import { EvidenceCard, EvidenceDetail } from "../components/evidence";
+import { MarkdownMessage } from "../components/chat-message";
+import { ChatPanel } from "../components/chat-panel";
+import {
+  BATCH_SIZE,
+  evidenceSource,
+  searchCorpus,
+  visibleEvidenceForQuery,
+} from "../lib/retrieval";
+import {
+  UI_STORAGE_KEY,
+  WORKSPACE_STORAGE_KEY,
+  readUiState,
+  readWorkspaceState,
+  writeUiState,
+  writeWorkspaceState,
+} from "../lib/workspace-storage";
+import { applyWorkspaceOperationBatch, workspaceOperationLabel } from "../lib/workspace-operations";
+import { loadProjectDetail, peekProjectDetail } from "../lib/project-details";
+import type {
+  ChatMessage,
+  CommandBundle,
+  CorpusItem,
+  Decision,
+  Evidence,
+  EvidenceAnnotation,
+  EvidenceCitation,
+  EvidenceDetailSelection,
+  EvidenceDocument,
+  ExplorationReport,
+  ProjectState,
+  Proposal,
+  Topic,
+  WorkspaceOperation,
+} from "../lib/types";
 
-type CorpusItem = {
-  id: string;
-  projectId: string;
-  project: string;
-  family: string;
-  region: string;
-  year: string;
-  strategy: string;
-  target: string;
-  intention: string;
-  condition: string;
-  quote: string;
-  sourceUrl: string;
-  imageUrl: string;
-  imageDescriptionUrl: string;
-  imageLicense: string;
-  imageArtist: string;
-};
-
-type Evidence = CorpusItem & {
-  sourceKind?: "local" | "web";
-  capturedAt?: string;
-  verificationStatus?: "curated" | "machine_verified";
-  fullText?: string;
-  imageUrls?: string[];
-  saved?: boolean;
-  rejected?: boolean;
-  strategyZh?: string;
-  intentionZh?: string;
-  annotations?: EvidenceAnnotation[];
-  annotationDisplay?: "all" | "latest";
-};
-type EvidenceAnnotation = {
-  id: string;
-  evidenceId: string;
-  type: "case" | "source_span";
-  note: string;
-  selectedQuote?: string;
-  prefix?: string;
-  suffix?: string;
-  start?: number;
-  end?: number;
-  createdAt: number;
-};
-type QueryStatus = "idle" | "running" | "complete";
-
-type ExploreQuery = {
-  id: string;
-  text: string;
-  retrievalTextEn?: string;
-  status: QueryStatus;
-  evidence: Evidence[];
-  showAll?: boolean;
-  sourceMode?: "local" | "web";
-  visibleEvidenceIds?: string[];
-  seenEvidenceIds?: string[];
-  savedView?: boolean;
-};
-
-type Topic = {
-  id: string;
-  name: string;
-  expanded: boolean;
-  queries: ExploreQuery[];
-  fresh?: boolean;
-};
-
-type Proposal = {
-  id: string;
-  kind: "query" | "topic";
-  title: string;
-  topicId?: string;
-  queryId?: string;
-  reason?: string;
-  source: "chat" | "evidence";
-  relation?: "refinement" | "new_direction";
-};
-
-type ChatMessage = {
-  id: string;
-  role: "user" | "assistant";
-  text: string;
-  fresh?: boolean;
-  commandBundleId?: string;
-  citations?: EvidenceCitation[];
-};
-
-type ProjectDetail = {
-  projectId: string;
-  project: string;
-  fullText: string;
-  images: Array<{
-    url: string;
-    descriptionUrl?: string;
-    description?: string;
-    license?: string;
-    artist?: string;
-  }>;
-};
-
-type EvidenceDetailSelection = { topicId: string; queryId: string; evidenceId: string };
-type EvidenceCitation = {
-  id: string;
-  topicId: string;
-  queryId: string;
-  evidenceId: string;
-  project: string;
-  strategy: string;
-  intention: string;
-  quote: string;
-  sourceUrl: string;
-  selectedQuote?: string;
-  documentId: string;
-};
-
-type EvidenceDocument = {
-  documentId: string;
-  snapshotVersion: string;
-  evidenceId: string;
-  projectId: string;
-  project: string;
-  topicId: string;
-  topic: string;
-  queryId: string;
-  query: string;
-  strategy: string;
-  intention: string;
-  quote: string;
-  sourceUrl: string;
-  sourceKind: "local" | "web";
-  capturedAt?: string;
-  fullText: string;
-  images: Array<{ url: string; description?: string; license?: string; artist?: string }>;
-  annotations: EvidenceAnnotation[];
-};
-
-type ProjectState = { title: string; brief: string; summary: string };
-type Decision = { id: string; type: string; detail: string; createdAt: number };
-type WorkspaceOperation = {
-  type: "add_topic" | "add_query" | "rename_topic" | "edit_query" | "archive_topic" | "archive_query" | "propose_topic" | "propose_query";
-  title?: string;
-  targetTopicId?: string;
-  targetTopicName?: string;
-  targetQueryId?: string;
-  reason?: string;
-};
-
-type CommandBundleOperation = WorkspaceOperation & {
-  id: string;
-  selected: boolean;
-};
-
-type CommandBundle = {
-  id: string;
-  status: "pending" | "applied" | "cancelled";
-  operations: CommandBundleOperation[];
-};
-
-type ExplorationReport = {
-  coreFindings: string[];
-  directions: Array<{
-    topic: string;
-    currentQuestions: string[];
-    insight: string;
-    nextStep: string;
-  }>;
-  keyPrecedents: Array<{
-    evidenceId: string;
-    project: string;
-    strategy: string;
-    intention: string;
-  }>;
-};
-
-const STORAGE_KEY = "precedent-studio-state-v4";
-const UI_STORAGE_KEY = "precedent-studio-ui-v3";
 const clamp = (value: number, minimum: number, maximum: number) =>
   Math.min(maximum, Math.max(minimum, value));
-
-const renderInlineMarkdown = (text: string): ReactNode[] => {
-  const chunks = text.split(/(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)]+\))/g);
-  return chunks.filter(Boolean).map((chunk, index) => {
-    const strong = chunk.match(/^\*\*([^*]+)\*\*$/);
-    if (strong) return <strong key={index}>{strong[1]}</strong>;
-    const code = chunk.match(/^`([^`]+)`$/);
-    if (code) return <code key={index}>{code[1]}</code>;
-    const link = chunk.match(/^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/);
-    if (link) return <a key={index} href={link[2]} target="_blank" rel="noreferrer">{link[1]}</a>;
-    return chunk;
-  });
-};
-
-function MarkdownMessage({ text }: { text: string }) {
-  const lines = text.replace(/\r/g, "").split("\n");
-  const blocks: ReactNode[] = [];
-  let list: Array<{ text: string; ordered: boolean }> = [];
-
-  const flushList = () => {
-    if (!list.length) return;
-    const ordered = list[0].ordered;
-    const Tag = ordered ? "ol" : "ul";
-    blocks.push(<Tag key={`list-${blocks.length}`}>{list.map((item, index) => (
-      <li key={index}>{renderInlineMarkdown(item.text)}</li>
-    ))}</Tag>);
-    list = [];
-  };
-
-  lines.forEach((rawLine) => {
-    const line = rawLine.trim();
-    if (!line) {
-      flushList();
-      return;
-    }
-    const unordered = line.match(/^[-*•]\s+(.+)$/);
-    const ordered = line.match(/^\d+[.)]\s+(.+)$/);
-    if (unordered || ordered) {
-      list.push({ text: (unordered?.[1] ?? ordered?.[1] ?? line), ordered: Boolean(ordered) });
-      return;
-    }
-    flushList();
-    const heading = line.match(/^(#{1,4})\s+(.+)$/);
-    if (heading) {
-      blocks.push(<h3 key={`heading-${blocks.length}`}>{renderInlineMarkdown(heading[2])}</h3>);
-    } else {
-      blocks.push(<p key={`paragraph-${blocks.length}`}>{renderInlineMarkdown(line)}</p>);
-    }
-  });
-  flushList();
-  return <div className="markdown-message">{blocks}</div>;
-}
-
-const balanceStreamingMarkdown = (text: string) => {
-  const strongMarkers = text.match(/\*\*/g)?.length ?? 0;
-  return strongMarkers % 2 ? `${text}**` : text;
-};
-
-function ProgressiveMarkdownMessage({ text, animate }: { text: string; animate?: boolean }) {
-  const characters = useMemo(() => Array.from(text), [text]);
-  const [visible, setVisible] = useState(0);
-
-  useEffect(() => {
-    if (!animate) return;
-    const step = Math.max(1, Math.ceil(characters.length / 520));
-    const timer = window.setInterval(() => {
-      setVisible((current) => {
-        const next = Math.min(characters.length, current + step);
-        if (next >= characters.length) window.clearInterval(timer);
-        return next;
-      });
-    }, 24);
-    return () => window.clearInterval(timer);
-  }, [animate, characters.length]);
-
-  const visibleCount = animate ? visible : characters.length;
-  return <MarkdownMessage text={balanceStreamingMarkdown(characters.slice(0, visibleCount).join(""))} />;
-}
-
-const projectDetailCache = new Map<string, ProjectDetail>();
-const loadProjectDetail = async (projectId: string) => {
-  const cached = projectDetailCache.get(projectId);
-  if (cached) return cached;
-  const response = await fetch(`/data/projects/${projectId}.json`);
-  if (!response.ok) throw new Error("Project detail unavailable");
-  const detail = await response.json() as ProjectDetail;
-  projectDetailCache.set(projectId, detail);
-  return detail;
-};
-
-function EvidenceCard({
-  item,
-  onOpen,
-  onToggle,
-  onCite,
-  onAddAnnotation,
-  onToggleAnnotationDisplay,
-  onDragStart,
-  onDrop,
-}: {
-  item: Evidence;
-  onOpen: () => void;
-  onToggle: (action: "saved" | "rejected") => void;
-  onCite: () => void;
-  onAddAnnotation: () => void;
-  onToggleAnnotationDisplay: () => void;
-  onDragStart: (event: ReactDragEvent<HTMLButtonElement>) => void;
-  onDrop: (event: ReactDragEvent<HTMLElement>) => void;
-}) {
-  const cardRef = useRef<HTMLElement>(null);
-  const [rowSpan, setRowSpan] = useState(1);
-  const annotations = [...(item.annotations ?? [])].sort((a, b) => b.createdAt - a.createdAt);
-  const visibleAnnotations = item.annotationDisplay === "latest" ? annotations.slice(0, 1) : annotations;
-
-  useEffect(() => {
-    const card = cardRef.current;
-    if (!card || typeof ResizeObserver === "undefined") return;
-    const update = () => setRowSpan(Math.max(1, Math.ceil((card.getBoundingClientRect().height + 4) / 8)));
-    update();
-    const observer = new ResizeObserver(update);
-    observer.observe(card);
-    return () => observer.disconnect();
-  }, [visibleAnnotations.length]);
-
-  return (
-    <article
-      ref={cardRef}
-      className={`evidence-card card-compact ${item.saved ? "card-saved" : ""}`}
-      style={{ gridRowEnd: `span ${rowSpan}` }}
-      onDragOver={(event) => event.preventDefault()}
-      onDrop={onDrop}
-    >
-      <button className="evidence-card-open" onClick={onOpen} aria-label={`查看 ${item.project} 的完整案例资料`}>
-        <div className="image-gallery gallery-visible-1">
-          {item.imageUrl ? <div className="image-wrap">
-            <img src={item.imageUrl} alt={item.project} loading="lazy" />
-            <span>{item.year || "先例"}</span>
-            {item.sourceKind === "web" && <em className="web-evidence-badge">WEB EVIDENCE</em>}
-          </div> : <div className="image-placeholder" />}
-        </div>
-        <div className="evidence-copy">
-          <span className="evidence-project">{item.project}</span>
-          <strong>{item.strategyZh || item.strategy}</strong>
-          <p>{item.intentionZh || item.intention}</p>
-        </div>
-      </button>
-      {visibleAnnotations.length > 0 && <div className="card-annotations">
-          <div className="annotation-heading">我的批注 · {annotations.length}</div>
-          {visibleAnnotations.map((annotation) => <div className="card-annotation" key={annotation.id}>
-            {annotation.selectedQuote && <blockquote>“{annotation.selectedQuote}”</blockquote>}
-            <p>{annotation.note}</p>
-          </div>)}
-          {annotations.length > 1 && <button onClick={onToggleAnnotationDisplay}>
-            {item.annotationDisplay === "latest" ? `展开全部 ${annotations.length} 条` : "仅显示最近一条"}
-          </button>}
-        </div>}
-      <div className="evidence-actions">
-        <button className={item.saved ? "saved" : ""} onClick={(event) => { event.stopPropagation(); onToggle("saved"); event.currentTarget.blur(); }}>
-          {item.saved ? "♥ 已收藏" : "♡ 收藏"}
-        </button>
-        <button onClick={(event) => { event.stopPropagation(); onCite(); event.currentTarget.blur(); }}>引用</button>
-        <button onClick={(event) => { event.stopPropagation(); onAddAnnotation(); event.currentTarget.blur(); }}>批注</button>
-        <button onClick={(event) => { event.stopPropagation(); onToggle("rejected"); event.currentTarget.blur(); }}>移出</button>
-      </div>
-      <button
-        className="evidence-drag-handle"
-        draggable
-        onClick={(event) => event.stopPropagation()}
-        onKeyDown={(event) => event.stopPropagation()}
-        onDragStart={onDragStart}
-        aria-label={`拖动调整 ${item.project} 的顺序`}
-        title="拖动调整顺序"
-      >⠿</button>
-    </article>
-  );
-}
-
-function EvidenceDetailModal({
-  item,
-  onClose,
-  onToggle,
-  onAddAnnotation,
-  onCite,
-}: {
-  item: Evidence;
-  onClose: () => void;
-  onToggle: (action: "saved" | "rejected") => void;
-  onAddAnnotation: (annotation: Omit<EvidenceAnnotation, "id" | "evidenceId" | "createdAt">) => void;
-  onCite: (selectedQuote?: string) => void;
-}) {
-  const [detail, setDetail] = useState<ProjectDetail | null>(() => projectDetailCache.get(item.projectId) ?? null);
-  const sourceRef = useRef<HTMLDivElement>(null);
-  const [selection, setSelection] = useState<{ start: number; end: number; quote: string; x: number; y: number } | null>(null);
-  const [openAnnotationId, setOpenAnnotationId] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (item.sourceKind === "web") {
-      setDetail(null);
-      return;
-    }
-    let active = true;
-    loadProjectDetail(item.projectId)
-      .then((payload) => { if (active) setDetail(payload); })
-      .catch(() => undefined);
-    return () => { active = false; };
-  }, [item.projectId, item.sourceKind]);
-
-  const images = useMemo(() => {
-    const candidates = [item.imageUrl, ...(item.imageUrls ?? []), ...(detail?.images ?? []).map((image) => image.url)].filter(Boolean);
-    return [...new Set(candidates)].slice(0, 12);
-  }, [detail, item.imageUrl, item.imageUrls]);
-
-  const sourceText = detail?.fullText || item.fullText || item.quote;
-
-  useEffect(() => {
-    const closeOnEscape = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [onClose]);
-
-  const addCaseAnnotation = () => {
-    const note = window.prompt("写下你对这个案例的判断");
-    if (!note?.trim()) return;
-    onAddAnnotation({ type: "case", note: note.trim() });
-  };
-
-  const captureSelection = () => {
-    const root = sourceRef.current;
-    const current = window.getSelection();
-    if (!root || !current || current.isCollapsed || !current.rangeCount) {
-      setSelection(null);
-      return;
-    }
-    const range = current.getRangeAt(0);
-    if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return;
-    const getSourceOffset = (node: Node, offset: number) => {
-      const element = (node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement)?.closest<HTMLElement>("[data-source-start]");
-      if (!element || !root.contains(element)) return null;
-      const local = document.createRange();
-      local.selectNodeContents(element);
-      local.setEnd(node, offset);
-      return Number(element.dataset.sourceStart ?? 0) + local.toString().length;
-    };
-    const start = getSourceOffset(range.startContainer, range.startOffset);
-    const end = getSourceOffset(range.endContainer, range.endOffset);
-    if (start === null || end === null || end <= start) return;
-    const quote = range.toString().trim();
-    if (!quote) return;
-    const rect = range.getBoundingClientRect();
-    setSelection({
-      start,
-      end,
-      quote,
-      x: clamp(rect.left + rect.width / 2, 108, window.innerWidth - 108),
-      y: Math.max(64, rect.top),
-    });
-  };
-
-  useEffect(() => {
-    const updateSelection = () => window.requestAnimationFrame(captureSelection);
-    document.addEventListener("pointerup", updateSelection);
-    document.addEventListener("keyup", updateSelection);
-    return () => {
-      document.removeEventListener("pointerup", updateSelection);
-      document.removeEventListener("keyup", updateSelection);
-    };
-  });
-
-  useEffect(() => {
-    const clearFloatingSelection = () => setSelection(null);
-    window.addEventListener("resize", clearFloatingSelection);
-    document.addEventListener("scroll", clearFloatingSelection, true);
-    return () => {
-      window.removeEventListener("resize", clearFloatingSelection);
-      document.removeEventListener("scroll", clearFloatingSelection, true);
-    };
-  }, []);
-
-  const commitSourceAnnotation = () => {
-    if (!selection || !sourceText) return;
-    const note = window.prompt("为选中的原文添加批注");
-    if (!note?.trim()) return;
-    onAddAnnotation({
-      type: "source_span",
-      note: note.trim(),
-      selectedQuote: selection.quote,
-      prefix: sourceText.slice(Math.max(0, selection.start - 60), selection.start),
-      suffix: sourceText.slice(selection.end, selection.end + 60),
-      start: selection.start,
-      end: selection.end,
-    });
-    window.getSelection()?.removeAllRanges();
-    setSelection(null);
-  };
-
-  const sourceAnnotations = (item.annotations ?? [])
-    .filter((annotation) => annotation.type === "source_span" && typeof annotation.start === "number" && typeof annotation.end === "number")
-    .sort((a, b) => (a.start ?? 0) - (b.start ?? 0));
-  const caseAnnotations = (item.annotations ?? []).filter((annotation) => annotation.type === "case").sort((a, b) => b.createdAt - a.createdAt);
-
-  const renderAnnotatedSource = (fullText: string) => {
-    const blocks: ReactNode[] = [];
-    let cursor = 0;
-    sourceAnnotations.forEach((annotation) => {
-      const start = clamp(annotation.start ?? 0, cursor, fullText.length);
-      const end = clamp(annotation.end ?? start, start, fullText.length);
-      if (start > cursor) blocks.push(<span data-source-start={cursor} key={`source-${cursor}`}>{fullText.slice(cursor, start)}</span>);
-      blocks.push(<span className="source-annotation-anchor" data-source-start={start} key={annotation.id}>
-        <mark>{fullText.slice(start, end)}</mark>
-        <button
-          className="annotation-dot"
-          onClick={() => setOpenAnnotationId((current) => current === annotation.id ? null : annotation.id)}
-          aria-label="查看批注"
-        />
-        {openAnnotationId === annotation.id && <span className="annotation-popover">{annotation.note}</span>}
-      </span>);
-      cursor = end;
-    });
-    if (cursor < fullText.length) blocks.push(<span data-source-start={cursor} key={`source-${cursor}`}>{fullText.slice(cursor)}</span>);
-    return blocks;
-  };
-
-  return (
-    <div className="evidence-modal-backdrop" role="presentation" onMouseDown={(event) => {
-      if (event.target === event.currentTarget) onClose();
-    }}>
-      <section className="evidence-modal-card" role="dialog" aria-modal={false} aria-label={`${item.project} 案例详情`}>
-        <header className="evidence-modal-header">
-          <div>
-            <span className="section-label">{item.sourceKind === "web" ? "联网证据 · 机器核验" : "来源可追溯案例库"}</span>
-            <h2>{item.project}</h2>
-            <p>{[item.year, item.region, item.family].filter(Boolean).join(" · ")}</p>
-          </div>
-          <div className="evidence-modal-actions">
-            <button className={item.saved ? "saved" : ""} onClick={() => onToggle("saved")}>{item.saved ? "♥ 已收藏" : "♡ 收藏"}</button>
-            <button onClick={() => onCite()}>引用到对话</button>
-            <button onClick={addCaseAnnotation}>添加案例批注</button>
-            <button onClick={() => { onToggle("rejected"); onClose(); }}>移出结果</button>
-            <button className="modal-x" onClick={onClose} aria-label="关闭案例详情">×</button>
-          </div>
-        </header>
-
-        <div className={`detail-image-gallery detail-images-${Math.min(images.length, 6)}`}>
-          {images.map((url, index) => <img src={url} alt={`${item.project} 图 ${index + 1}`} key={url} loading="lazy" />)}
-        </div>
-
-        <div className="evidence-modal-body">
-          <section>
-            <span>Strategy</span>
-            <h3>{item.strategyZh || item.strategy}</h3>
-          </section>
-          <section>
-            <span>Documented intention</span>
-            <h3>{item.intentionZh || item.intention}</h3>
-          </section>
-          <blockquote>{item.quote}</blockquote>
-          {caseAnnotations.length > 0 && <section className="detail-case-annotations">
-            <span>我的案例批注</span>
-            {caseAnnotations.map((annotation) => <p key={annotation.id}>{annotation.note}</p>)}
-          </section>}
-          {sourceText ? (
-            <section className="full-source-text">
-              <div className="source-text-heading"><span>{item.sourceKind === "web" ? "网页来源正文" : "Wikipedia 项目原文"}</span><small>划选文字可批注或引用到对话</small></div>
-              <div
-                ref={sourceRef}
-                className="annotatable-source"
-                role="textbox"
-                aria-readonly="true"
-                tabIndex={0}
-              >{renderAnnotatedSource(sourceText)}</div>
-            </section>
-          ) : <p className="detail-loading">正在载入项目原文…</p>}
-          <a className="detail-source-link" href={item.sourceUrl} target="_blank" rel="noreferrer">查看原始来源 ↗</a>
-        </div>
-      </section>
-      {selection && createPortal(<div className="selection-action-tool" style={{ left: selection.x, top: selection.y }} onMouseDown={(event) => event.preventDefault()}>
-        <button onClick={commitSourceAnnotation}>添加批注</button>
-        <button onClick={() => { onCite(selection.quote); window.getSelection()?.removeAllRanges(); setSelection(null); }}>引用到对话</button>
-      </div>, document.body)}
-    </div>
-  );
-}
-
-const stopWords = new Set([
-  "a", "an", "and", "are", "as", "at", "be", "by", "can", "for", "from",
-  "how", "in", "into", "is", "of", "on", "or", "the", "their", "through",
-  "to", "what", "which", "while", "with", "建筑", "如何", "可以", "一个", "什么",
-]);
-
-const synonyms: Record<string, string[]> = {
-  open: ["public", "access", "permeable", "porous", "continuity"],
-  public: ["civic", "community", "shared", "access", "gather"],
-  ground: ["ground-floor", "plaza", "street", "pedestrian", "podium", "pilotis"],
-  elevated: ["raised", "lift", "pilotis", "suspend", "stilt"],
-  raised: ["elevated", "lift", "pilotis", "stilt"],
-  flood: ["water", "resilien", "raised", "elevated", "drain"],
-  climate: ["shade", "ventilat", "thermal", "rain", "sun"],
-  ventilat: ["air", "airflow", "breeze", "porous", "open"],
-  light: ["daylight", "illuminat", "window", "skylight"],
-  community: ["public", "civic", "social", "gather"],
-  circulat: ["route", "movement", "passage", "corridor", "access"],
-  material: ["timber", "wood", "brick", "stone", "concrete", "steel", "glass"],
-  waterfront: ["water", "river", "harbour", "shore", "coast"],
-  indoor: ["interior", "inside"],
-  outdoor: ["exterior", "outside", "landscape", "terrace", "courtyard"],
-};
-
-const phraseAliases: Array<[RegExp, string]> = [
-  [/底层架空|首层架空/g, " raised ground floor pilotis "],
-  [/首层开放|底层开放/g, " open public ground floor "],
-  [/公共空间/g, " public civic space "],
-  [/社区活动|公共活动/g, " community public activity "],
-  [/自然通风/g, " natural ventilation airflow "],
-  [/遮阳|遮阴/g, " solar shading shade "],
-  [/防洪|洪水/g, " flood resilience raised "],
-  [/室内外/g, " indoor outdoor transition "],
-  [/滨水/g, " waterfront river landscape "],
-  [/流线|交通组织/g, " circulation movement route "],
-  [/采光|日照/g, " daylight illumination sun "],
-  [/庭院/g, " courtyard open space "],
-  [/半室外/g, " semi outdoor sheltered transition "],
-];
-
-const stemToken = (token: string) => {
-  if (token.length <= 4 || /[^a-z-]/.test(token)) return token;
-  return token
-    .replace(/(ization|isation)$/, "ize")
-    .replace(/(ation|ition|tion|ment|ness)$/, "")
-    .replace(/(ingly|edly|ing|ed)$/, "")
-    .replace(/(ies)$/, "y")
-    .replace(/(es|s)$/, "");
-};
-
-const tokenize = (value: string) =>
-  phraseAliases
-    .reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), value.toLowerCase())
-    .replace(/[^\p{L}\p{N}-]+/gu, " ")
-    .split(/\s+/)
-    .filter((token) => token.length > 1 && !stopWords.has(token))
-    .map(stemToken);
-
-const aliasesFor = (token: string) =>
-  Object.entries(synonyms).find(([key]) => stemToken(key) === token)?.[1] ?? [];
-
-const fieldTokens = (item: CorpusItem) => ({
-  intention: tokenize(item.intention),
-  strategy: tokenize(item.strategy),
-  target: tokenize(item.target),
-  condition: tokenize(item.condition),
-  quote: tokenize(item.quote),
-  project: tokenize(item.project),
-});
-
-const scoreItem = (item: CorpusItem, query: string, rarity: Map<string, number>) => {
-  const baseTokens = tokenize(query);
-  const queryTokens = new Set(
-    baseTokens.flatMap((token) => [token, ...aliasesFor(token).map(stemToken)]),
-  );
-  const itemTokens = fieldTokens(item);
-  const fields = [
-    [itemTokens.intention, 4.4],
-    [itemTokens.strategy, 3.2],
-    [itemTokens.target, 2.1],
-    [itemTokens.condition, 1.8],
-    [itemTokens.quote, 0.55],
-    [itemTokens.project, 0.45],
-  ] as const;
-
-  let score = 0;
-  let matchedBaseTokens = 0;
-  fields.forEach(([field, weight]) => {
-    const tokens = new Set(field);
-    queryTokens.forEach((token) => {
-      if (tokens.has(token)) score += weight * (rarity.get(token) ?? 1);
-    });
-  });
-
-  const allTokens = new Set(Object.values(itemTokens).flat());
-  baseTokens.forEach((token) => {
-    if (allTokens.has(token) || aliasesFor(token).some((alias) => allTokens.has(stemToken(alias)))) {
-      matchedBaseTokens += 1;
-    }
-  });
-  score += matchedBaseTokens * 1.6;
-  if (baseTokens.length > 1 && matchedBaseTokens === baseTokens.length) score += 6;
-
-  const normalizedQuery = baseTokens.join(" ");
-  if (normalizedQuery && tokenize(item.intention).join(" ").includes(normalizedQuery)) score += 8;
-  return score;
-};
-
-const jaccard = (left: string[], right: string[]) => {
-  const a = new Set(left);
-  const b = new Set(right);
-  const intersection = [...a].filter((token) => b.has(token)).length;
-  const union = new Set([...a, ...b]).size;
-  return union ? intersection / union : 0;
-};
-
-const stableHash = (value: string) => {
-  let hash = 2166136261;
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index);
-    hash = Math.imul(hash, 16777619);
-  }
-  return hash >>> 0;
-};
-
-const BATCH_SIZE = 8;
-const evidenceSource = (item: Evidence) => item.sourceKind ?? "local";
-const visibleEvidenceForQuery = (query: ExploreQuery) => {
-  const available = query.evidence.filter((item) => !item.rejected);
-  if (query.savedView) return available.filter((item) => item.saved || item.annotations?.length);
-  const source = query.sourceMode ?? "local";
-  const sourceItems = available.filter((item) => evidenceSource(item) === source);
-  if (!query.visibleEvidenceIds?.length) return sourceItems.slice(0, BATCH_SIZE);
-  const visible = new Set(query.visibleEvidenceIds);
-  return sourceItems.filter((item) => visible.has(item.id));
-};
-
-const searchCorpus = (corpus: CorpusItem[], query: string, limit = 32) => {
-  const queryTokens = new Set(
-    tokenize(query).flatMap((token) => [token, ...aliasesFor(token).map(stemToken)]),
-  );
-  const documentFrequency = new Map<string, number>();
-  corpus.forEach((item) => {
-    const tokens = new Set(Object.values(fieldTokens(item)).flat());
-    queryTokens.forEach((token) => {
-      if (tokens.has(token)) documentFrequency.set(token, (documentFrequency.get(token) ?? 0) + 1);
-    });
-  });
-  const rarity = new Map<string, number>();
-  queryTokens.forEach((token) => {
-    const frequency = documentFrequency.get(token) ?? 0;
-    rarity.set(token, 1 + Math.log((corpus.length + 1) / (frequency + 1)) * 0.35);
-  });
-
-  const scored = corpus
-    .map((item) => ({ item, score: scoreItem(item, query, rarity) }))
-    .filter((entry) => entry.score > 0)
-    .sort((a, b) => b.score - a.score || stableHash(`${query}:${a.item.id}`) - stableHash(`${query}:${b.item.id}`));
-
-  const seenProjects = new Set<string>();
-  const selectedStrategies: string[][] = [];
-  const selectedFamilies = new Map<string, number>();
-  const results: Evidence[] = [];
-  const candidates = scored.slice(0, Math.max(120, limit * 12));
-  while (results.length < limit) {
-    const available = candidates.filter((entry) => !seenProjects.has(entry.item.projectId));
-    if (!available.length) break;
-    const maxScore = Math.max(...available.map((entry) => entry.score), 1);
-    const next = available
-      .map((entry) => {
-        const strategy = tokenize(entry.item.strategy);
-        const similarity = selectedStrategies.length
-          ? Math.max(...selectedStrategies.map((tokens) => jaccard(tokens, strategy)))
-          : 0;
-        const familyRepeats = selectedFamilies.get(entry.item.family) ?? 0;
-        const rerankScore = entry.score / maxScore - similarity * 0.28 - familyRepeats * 0.05;
-        return { ...entry, strategy, rerankScore };
-      })
-      .sort((a, b) => b.rerankScore - a.rerankScore || b.score - a.score)[0];
-    if (!next) break;
-    seenProjects.add(next.item.projectId);
-    selectedStrategies.push(next.strategy);
-    selectedFamilies.set(next.item.family, (selectedFamilies.get(next.item.family) ?? 0) + 1);
-    results.push(next.item);
-  }
-  return results;
-};
 
 const makeId = (prefix: string) =>
   `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -816,26 +104,23 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    try {
-      const stored = window.localStorage.getItem(UI_STORAGE_KEY);
-      if (stored) {
-        const state = JSON.parse(stored);
-        if (typeof state.workspacePercent === "number") setWorkspacePercent(clamp(state.workspacePercent, 52, 82));
-        if (state.expandedQueries && typeof state.expandedQueries === "object") setExpandedQueries(state.expandedQueries);
-        if (state.queryCanvasHeights && typeof state.queryCanvasHeights === "object") setQueryCanvasHeights(state.queryCanvasHeights);
-      }
-    } finally {
+    const frame = window.requestAnimationFrame(() => {
+      const state = readUiState(window.localStorage);
+      if (typeof state?.workspacePercent === "number") setWorkspacePercent(clamp(state.workspacePercent, 52, 82));
+      if (state?.expandedQueries && typeof state.expandedQueries === "object") setExpandedQueries(state.expandedQueries);
+      if (state?.queryCanvasHeights && typeof state.queryCanvasHeights === "object") setQueryCanvasHeights(state.queryCanvasHeights);
       setUiReady(true);
-    }
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, []);
 
   useEffect(() => {
     if (!uiReady) return;
-    window.localStorage.setItem(UI_STORAGE_KEY, JSON.stringify({
+    writeUiState(window.localStorage, {
       workspacePercent,
       expandedQueries,
       queryCanvasHeights,
-    }));
+    });
   }, [expandedQueries, queryCanvasHeights, uiReady, workspacePercent]);
 
   useEffect(() => {
@@ -870,27 +155,33 @@ export default function Home() {
   }, [openTopicMenu]);
 
   useEffect(() => {
-    try {
-      const stored = window.localStorage.getItem(STORAGE_KEY);
-      if (stored) {
-        const state = JSON.parse(stored);
-        if (state.project?.brief) setProject(state.project);
-        if (Array.isArray(state.topics)) setTopics(state.topics);
-        if (Array.isArray(state.archivedTopics)) setArchivedTopics(state.archivedTopics);
-        if (Array.isArray(state.proposals)) setProposals(state.proposals);
-        if (Array.isArray(state.dismissedSuggestions)) setDismissedSuggestions(state.dismissedSuggestions);
-        if (Array.isArray(state.decisions)) setDecisions(state.decisions);
-        if (Array.isArray(state.messages)) setMessages(state.messages);
-        if (Array.isArray(state.commandBundles)) setCommandBundles(state.commandBundles);
-      }
-    } finally {
+    if (!modal) return;
+    const closeModalOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setModal(null);
+    };
+    window.addEventListener("keydown", closeModalOnEscape);
+    return () => window.removeEventListener("keydown", closeModalOnEscape);
+  }, [modal]);
+
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => {
+      const state = readWorkspaceState(window.localStorage);
+      if (state?.project?.brief) setProject(state.project);
+      if (Array.isArray(state?.topics)) setTopics(state.topics);
+      if (Array.isArray(state?.archivedTopics)) setArchivedTopics(state.archivedTopics);
+      if (Array.isArray(state?.proposals)) setProposals(state.proposals);
+      if (Array.isArray(state?.dismissedSuggestions)) setDismissedSuggestions(state.dismissedSuggestions);
+      if (Array.isArray(state?.decisions)) setDecisions(state.decisions);
+      if (Array.isArray(state?.messages)) setMessages(state.messages);
+      if (Array.isArray(state?.commandBundles)) setCommandBundles(state.commandBundles);
       setStateReady(true);
-    }
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, []);
 
   useEffect(() => {
     if (!stateReady) return;
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({
+    writeWorkspaceState(window.localStorage, {
       topics,
       project,
       archivedTopics,
@@ -899,7 +190,7 @@ export default function Home() {
       decisions,
       messages: messages.map((entry) => ({ id: entry.id, role: entry.role, text: entry.text, commandBundleId: entry.commandBundleId, citations: entry.citations })),
       commandBundles,
-    }));
+    });
   }, [archivedTopics, commandBundles, decisions, dismissedSuggestions, messages, project, proposals, stateReady, topics]);
 
   useEffect(() => {
@@ -986,7 +277,7 @@ export default function Home() {
   const evidenceDocument = (topicId: string, queryId: string, item: Evidence): EvidenceDocument => {
     const topic = topics.find((entry) => entry.id === topicId);
     const query = topic?.queries.find((entry) => entry.id === queryId);
-    const cachedDetail = projectDetailCache.get(item.projectId);
+    const cachedDetail = peekProjectDetail(item.projectId);
     const snapshotVersion = item.capturedAt || (item.sourceKind === "web" ? "web-current" : "curated-v1");
     return {
       documentId: `${item.sourceKind ?? "local"}:${item.projectId}:${snapshotVersion}`,
@@ -1546,114 +837,33 @@ export default function Home() {
     setChatCitations([]);
     setReportSummary("");
     setReportData(null);
-    window.localStorage.removeItem(STORAGE_KEY);
+    window.localStorage.removeItem(WORKSPACE_STORAGE_KEY);
     window.localStorage.removeItem(UI_STORAGE_KEY);
   };
 
   const applyWorkspaceOperations = (operations: WorkspaceOperation[]) => {
     if (!operations.length) return;
-    const nextTopics = topics.map((topic) => ({ ...topic, queries: [...topic.queries] }));
-    const nextArchived = [...archivedTopics];
-    const nextProposals: Proposal[] = [];
-    const newDecisions: Decision[] = [];
-    const normalise = (value?: string) => value?.trim().toLocaleLowerCase();
-    const findTopicIndex = (operation: WorkspaceOperation) => nextTopics.findIndex((topic) =>
-      (operation.targetTopicId && topic.id === operation.targetTopicId)
-      || (operation.targetTopicName && normalise(topic.name) === normalise(operation.targetTopicName)),
+    const result = applyWorkspaceOperationBatch(
+      { topics, archivedTopics, proposals },
+      operations,
+      { makeId },
     );
-    const decide = (type: string, detail: string) => newDecisions.push({ id: makeId("decision"), type, detail, createdAt: Date.now() });
-
-    operations.forEach((operation) => {
-      if (operation.type === "add_topic" && operation.title?.trim()) {
-        if (nextTopics.some((topic) => normalise(topic.name) === normalise(operation.title))) return;
-        const topic: Topic = { id: makeId("topic"), name: operation.title.trim(), expanded: true, fresh: true, queries: [] };
-        nextTopics.push(topic);
-        decide("topic_added", topic.name);
-        return;
-      }
-      if (operation.type === "propose_topic" && operation.title?.trim()) {
-        nextProposals.push({ id: makeId("proposal"), kind: "topic", title: operation.title.trim(), reason: operation.reason, source: "chat" });
-        return;
-      }
-      const topicIndex = findTopicIndex(operation);
-      if (operation.type === "add_query" && topicIndex >= 0 && operation.title?.trim()) {
-        const topic = nextTopics[topicIndex];
-        if (topic.queries.some((query) => normalise(query.text) === normalise(operation.title))) return;
-        nextTopics[topicIndex] = {
-          ...topic,
-          expanded: true,
-          queries: [...topic.queries, { id: makeId("query"), text: operation.title.trim(), status: "idle", evidence: [] }],
-        };
-        decide("query_added", `${topic.name}: ${operation.title.trim()}`);
-        return;
-      }
-      if (operation.type === "propose_query" && topicIndex >= 0 && operation.title?.trim()) {
-        nextProposals.push({
-          id: makeId("proposal"),
-          kind: "query",
-          title: operation.title.trim(),
-          topicId: nextTopics[topicIndex].id,
-          reason: operation.reason,
-          source: "chat",
-        });
-        return;
-      }
-      if (operation.type === "rename_topic" && topicIndex >= 0 && operation.title?.trim()) {
-        const previous = nextTopics[topicIndex].name;
-        nextTopics[topicIndex] = { ...nextTopics[topicIndex], name: operation.title.trim(), fresh: true };
-        decide("topic_renamed", `${previous} -> ${operation.title.trim()}`);
-        return;
-      }
-      if (operation.type === "archive_topic" && topicIndex >= 0) {
-        const [removed] = nextTopics.splice(topicIndex, 1);
-        nextArchived.push(removed);
-        decide("topic_archived", removed.name);
-        return;
-      }
-      const queryOwnerIndex = nextTopics.findIndex((topic) => topic.queries.some((query) => query.id === operation.targetQueryId));
-      if (queryOwnerIndex < 0) return;
-      const owner = nextTopics[queryOwnerIndex];
-      const queryIndex = owner.queries.findIndex((query) => query.id === operation.targetQueryId);
-      if (operation.type === "edit_query" && operation.title?.trim()) {
-        const previous = owner.queries[queryIndex].text;
-        const queries = [...owner.queries];
-        queries[queryIndex] = { ...queries[queryIndex], text: operation.title.trim(), retrievalTextEn: undefined, status: "idle", evidence: [] };
-        nextTopics[queryOwnerIndex] = { ...owner, queries };
-        decide("query_edited", `${previous} -> ${operation.title.trim()}`);
-      } else if (operation.type === "archive_query") {
-        const removed = owner.queries[queryIndex];
-        nextTopics[queryOwnerIndex] = { ...owner, queries: owner.queries.filter((query) => query.id !== removed.id) };
-        evidencePlannerVersions.current.set(removed.id, (evidencePlannerVersions.current.get(removed.id) ?? 0) + 1);
-        decide("query_archived", removed.id);
-      }
+    result.archivedQueryIds.forEach((queryId) => {
+      evidencePlannerVersions.current.set(queryId, (evidencePlannerVersions.current.get(queryId) ?? 0) + 1);
     });
-
-    const activeTopicIds = new Set(nextTopics.map((topic) => topic.id));
-    const activeQueryIds = new Set(nextTopics.flatMap((topic) => topic.queries.map((query) => query.id)));
-    setTopics(nextTopics);
-    setArchivedTopics(nextArchived);
-    setProposals((items) => [...nextProposals, ...items]
-      .filter((proposal, index, all) => all.findIndex((candidate) => normalise(candidate.title) === normalise(proposal.title)) === index)
-      .filter((proposal) => (!proposal.topicId || activeTopicIds.has(proposal.topicId)) && (!proposal.queryId || activeQueryIds.has(proposal.queryId)))
-      .slice(0, 8));
-    setDecisions((items) => [...items, ...newDecisions].slice(-60));
-    if (detailSelection && (!activeTopicIds.has(detailSelection.topicId) || !activeQueryIds.has(detailSelection.queryId))) setDetailSelection(null);
-    if (nextTopics.some((topic) => topic.fresh)) {
+    const activeTopicIds = new Set(result.topics.map((topic) => topic.id));
+    const activeQueryIds = new Set(result.topics.flatMap((topic) => topic.queries.map((query) => query.id)));
+    setTopics(result.topics);
+    setArchivedTopics(result.archivedTopics);
+    setProposals(result.proposals);
+    setDecisions((items) => [...items, ...result.decisions].slice(-60));
+    if (detailSelection && (!activeTopicIds.has(detailSelection.topicId) || !activeQueryIds.has(detailSelection.queryId))) {
+      setDetailSelection(null);
+    }
+    if (result.topics.some((topic) => topic.fresh)) {
       window.setTimeout(() => setTopics((items) => items.map((topic) => ({ ...topic, fresh: false }))), 900);
     }
   };
-
-  const commandLabel = (operation: WorkspaceOperation) => {
-    const target = operation.targetTopicName ? ` · ${operation.targetTopicName}` : "";
-    if (operation.type === "add_topic" || operation.type === "propose_topic") return `新增概念：${operation.title ?? ""}`;
-    if (operation.type === "add_query" || operation.type === "propose_query") return `新增查询${target}：${operation.title ?? ""}`;
-    if (operation.type === "rename_topic") return `重命名概念${target}：${operation.title ?? ""}`;
-    if (operation.type === "edit_query") return `修改查询：${operation.title ?? ""}`;
-    if (operation.type === "archive_topic") return `归档概念${target}`;
-    if (operation.type === "archive_query") return "归档查询";
-    return operation.title ?? operation.type;
-  };
-
   const toggleCommand = (bundleId: string, operationId: string) => {
     setCommandBundles((items) => items.map((bundle) => bundle.id === bundleId ? {
       ...bundle,
@@ -1692,7 +902,7 @@ export default function Home() {
     setCommandBundles((items) => items.map((item) => item.id === bundleId
       ? { ...item, status: "applied", operations: item.operations.map((operation) => selectAll ? { ...operation, selected: true } : operation) }
       : item));
-    recordDecision("chat_action_bundle_applied", chosen.map(commandLabel).join(" | "));
+    recordDecision("chat_action_bundle_applied", chosen.map(workspaceOperationLabel).join(" | "));
   };
 
   const submitChat = async (event: FormEvent) => {
@@ -2165,123 +1375,43 @@ export default function Home() {
         }}
       ><span /></button>
 
-      <aside className="chat-panel" aria-label="AI chat">
-        <header className="chat-header">
-          <div className="ai-orb">A</div>
-          <div>
-            <h2>设计伙伴</h2>
-            <span>基于当前工作区</span>
-          </div>
-          <button className="icon-button" aria-label="Chat options">•••</button>
-        </header>
-
-        <div
-          className="chat-thread"
-          ref={chatThreadRef}
-          onScroll={(event) => {
-            const thread = event.currentTarget;
-            chatPinnedToBottom.current = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 72;
-          }}
-        >
-          <div className="chat-content" ref={chatContentRef}>
-            {messages.map((item) => {
-              const bundle = item.commandBundleId
-                ? commandBundles.find((entry) => entry.id === item.commandBundleId)
-                : undefined;
-              return (
-                <div className="chat-turn" key={item.id}>
-                  <div className={`message ${item.role === "user" ? "user-message" : "ai-message"} ${item.fresh ? "message-enter" : ""}`}>
-                    {item.role === "assistant" && <span className="message-author">AI</span>}
-                    {item.role === "assistant" ? <ProgressiveMarkdownMessage text={item.text} animate={item.fresh} /> : item.text}
-                    {item.role === "user" && item.citations && item.citations.length > 0 && (
-                      <div className="sent-citations" aria-label="本轮引用的案例">
-                        {item.citations.map((citation) => (
-                          <button
-                            type="button"
-                            key={citation.id}
-                            onClick={() => setDetailSelection({ topicId: citation.topicId, queryId: citation.queryId, evidenceId: citation.evidenceId })}
-                          >
-                            ↗ {citation.project}{citation.selectedQuote ? " · 原文选段" : ""}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                  {bundle && (
-                    <section className={`command-bundle command-bundle-${bundle.status}`} aria-label="待执行的工作区更新">
-                      <header>
-                        <span>工作区更新</span>
-                        <small>{bundle.status === "pending" ? "确认后执行" : bundle.status === "applied" ? "已执行" : "已取消"}</small>
-                      </header>
-                      <div className="command-list">
-                        {bundle.operations.map((operation) => (
-                          <label key={operation.id}>
-                            <input
-                              type="checkbox"
-                              checked={operation.selected}
-                              disabled={bundle.status !== "pending"}
-                              onChange={() => toggleCommand(bundle.id, operation.id)}
-                            />
-                            <span>
-                              {commandLabel(operation)}
-                              {operation.reason && <small>{operation.reason}</small>}
-                            </span>
-                          </label>
-                        ))}
-                      </div>
-                      {bundle.status === "pending" && (
-                        <footer>
-                          <button className="primary-action" onClick={() => confirmCommandBundle(bundle.id)}>确认所选</button>
-                          <button className="quiet-button" onClick={() => confirmCommandBundle(bundle.id, true)}>全部确认</button>
-                          <button className="quiet-button" onClick={() => cancelCommandBundle(bundle.id)}>取消</button>
-                        </footer>
-                      )}
-                    </section>
-                  )}
-                </div>
-              );
-            })}
-            {chatBusy && (
-              <div className="message ai-message thinking-message" aria-live="polite">
-                <span className="message-author">AI</span>
-                <span className="thinking-dot" /><span className="thinking-dot" /><span className="thinking-dot" />
-              </div>
-            )}
-            {proposals.length > 0 && (
-              <button className="chat-proposal-count" onClick={() => proposalRef.current?.scrollIntoView({ behavior: "smooth", block: "center" })}>
-                <span>{proposals.length}</span> 条待确认建议在工作区 ↗
-              </button>
-            )}
-            <div className="chat-end" ref={chatEndRef} aria-hidden="true" />
-          </div>
-        </div>
-
-        <form className="composer" onSubmit={submitChat}>
-          {chatCitations.length > 0 && <div className="chat-citations" aria-label="正在引用的案例">
-            {chatCitations.map((citation) => <button
-              type="button"
-              className="citation-chip"
-              key={citation.id}
-              onClick={() => setDetailSelection({ topicId: citation.topicId, queryId: citation.queryId, evidenceId: citation.evidenceId })}
-            >
-              <span>{citation.project}{citation.selectedQuote ? " · 原文选段" : ""}</span>
-              <i onClick={(event) => { event.stopPropagation(); setChatCitations((items) => items.filter((item) => item.id !== citation.id)); }}>×</i>
-            </button>)}
-          </div>}
-          <textarea value={message} onChange={(event) => setMessage(event.target.value)} placeholder="讨论设计意图，或明确修改探索计划……" aria-label="给设计伙伴发送消息" />
-          <div className="composer-footer">
-            <button type="button" className="attach-button" aria-label="Attach brief">＋</button>
-            <button type="submit" className="send-button" disabled={!message.trim() || chatBusy}>{chatBusy ? "思考中" : "发送 ↗"}</button>
-          </div>
-        </form>
-      </aside>
+      <ChatPanel
+        messages={messages}
+        commandBundles={commandBundles}
+        proposals={proposals}
+        citations={chatCitations}
+        message={message}
+        busy={chatBusy}
+        threadRef={chatThreadRef}
+        contentRef={chatContentRef}
+        endRef={chatEndRef}
+        onPinnedChange={(pinned) => { chatPinnedToBottom.current = pinned; }}
+        onOpenCitation={(citation) => setDetailSelection({ topicId: citation.topicId, queryId: citation.queryId, evidenceId: citation.evidenceId })}
+        onToggleCommand={toggleCommand}
+        onConfirmBundle={confirmCommandBundle}
+        onCancelBundle={cancelCommandBundle}
+        onJumpToProposals={() => proposalRef.current?.scrollIntoView({ behavior: "smooth", block: "center" })}
+        onRemoveCitation={(citationId) => setChatCitations((items) => items.filter((item) => item.id !== citationId))}
+        onMessageChange={setMessage}
+        onSubmit={submitChat}
+      />
 
       {modal && (
-        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
-          if (event.target === event.currentTarget) setModal(null);
-        }}>
-          <section className={`modal-card ${modal === "report" ? "report-modal-card" : ""}`} role="dialog" aria-modal="true" aria-label={modal === "brief" ? "项目任务书" : "探索报告"}>
-            <button className="modal-close" onClick={() => setModal(null)} aria-label="Close">×</button>
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onPointerDown={(event) => {
+            if (event.target === event.currentTarget) setModal(null);
+          }}
+        >
+          <section
+            className={`modal-card ${modal === "report" ? "report-modal-card" : ""}`}
+            role="dialog"
+            aria-modal="true"
+            aria-label={modal === "brief" ? "项目任务书" : "探索报告"}
+            onPointerDown={(event) => event.stopPropagation()}
+          >
+            <button type="button" className="modal-close" onClick={() => setModal(null)} aria-label="关闭">×</button>
             {modal === "brief" ? (
               <>
                 <span className="section-label">项目任务书</span>
@@ -2395,7 +1525,7 @@ export default function Home() {
       )}
 
       {detailEvidence && (
-        <EvidenceDetailModal
+        <EvidenceDetail
           item={detailEvidence.evidence}
           onClose={() => setDetailSelection(null)}
           onToggle={(action) => toggleEvidence(

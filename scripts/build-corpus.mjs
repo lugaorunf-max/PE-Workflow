@@ -1,42 +1,40 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const siteRoot = path.resolve(scriptDir, "..");
 const llmRoot = path.resolve(siteRoot, "..");
+const dataRoot = process.env.PRECEDENT_DATA_ROOT
+  ? path.resolve(process.env.PRECEDENT_DATA_ROOT)
+  : path.join(llmRoot, "data");
 
 const propositionsPath = path.join(
-  llmRoot,
-  "data",
+  dataRoot,
   "processed",
   "wikipedia_broad_proposition_200_v1",
   "propositions.jsonl",
 );
 const projectsPath = path.join(
-  llmRoot,
-  "data",
+  dataRoot,
   "processed",
   "wikipedia_broad_proposition_200_v1",
   "projects.jsonl",
 );
 const imageRecordsPath = path.join(
-  llmRoot,
-  "data",
+  dataRoot,
   "raw",
   "wikipedia_precedent_images_200_v1",
   "download_records.jsonl",
 );
 const allImageRecordsPath = path.join(
-  llmRoot,
-  "data",
+  dataRoot,
   "raw",
   "wikipedia_precedent_all_images_200_v1",
   "download_records.jsonl",
 );
 const projectTextRoot = path.join(
-  llmRoot,
-  "data",
+  dataRoot,
   "raw",
   "wikipedia_precedent_text_1900plus_v1",
 );
@@ -46,6 +44,27 @@ const readJsonl = async (filePath) =>
     .split(/\r?\n/)
     .filter(Boolean)
     .map((line) => JSON.parse(line));
+
+const requiredSources = [
+  propositionsPath,
+  projectsPath,
+  imageRecordsPath,
+  allImageRecordsPath,
+  projectTextRoot,
+];
+
+try {
+  await Promise.all(requiredSources.map((source) => access(source)));
+} catch {
+  console.error([
+    "Corpus rebuild is a maintainer-only task and requires the external source dataset.",
+    `Expected data root: ${dataRoot}`,
+    "Normal development and deployment use the generated corpus already committed under public/data.",
+    "Maintainers may set PRECEDENT_DATA_ROOT to the directory containing processed/ and raw/.",
+  ].join("\n"));
+  process.exitCode = 1;
+  throw new Error("External precedent source data is unavailable");
+}
 
 const [propositions, projects, imageRecords, allImageRecords] = await Promise.all([
   readJsonl(propositionsPath),

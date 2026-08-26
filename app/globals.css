@@ -278,9 +278,10 @@ h1 { font-size:28px; font-weight:570; margin-top:6px; }
 .selection-action-tool button:hover { background:#f2e7d9; }
 .chat-citations { display:flex; flex-wrap:wrap; gap:6px; padding:8px 10px 0; }
 .citation-chip { display:flex; align-items:center; gap:8px; max-width:100%; border:1px solid #ccd8cf; border-radius:999px; padding:5px 7px 5px 10px; background:#edf4ef; color:#315f49; font-size:10px; cursor:pointer; }
-.citation-chip span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.citation-chip i { display:grid; place-items:center; width:17px; height:17px; border-radius:50%; font-style:normal; }
-.citation-chip i:hover { background:#d8e8dd; }
+.citation-chip-open,.citation-chip-remove { border:0; padding:0; background:transparent; color:inherit; cursor:pointer; }
+.citation-chip-open { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.citation-chip-remove { display:grid; flex:0 0 auto; place-items:center; width:17px; height:17px; border-radius:50%; }
+.citation-chip-remove:hover { background:#d8e8dd; }
 .sent-citations { display:flex; flex-wrap:wrap; gap:5px; margin-top:8px; padding-top:7px; border-top:1px solid rgba(74,92,80,.14); }
 .sent-citations button { max-width:100%; overflow:hidden; border:1px solid #ccd8cf; border-radius:999px; padding:4px 8px; background:#edf4ef; color:#315f49; font-size:10px; text-overflow:ellipsis; white-space:nowrap; cursor:pointer; }
 .sent-citations button:hover { background:#dfece3; }
