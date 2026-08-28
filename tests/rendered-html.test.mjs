@@ -1,21 +1,53 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import net from "node:net";
 import test from "node:test";
 
-async function render() {
-  const workerUrl = new URL("../dist/server/index.js", import.meta.url);
-  workerUrl.searchParams.set("test", `${process.pid}-${Date.now()}`);
-  const { default: worker } = await import(workerUrl.href);
-
-  return worker.fetch(
-    new Request("http://localhost/", { headers: { accept: "text/html", host: "localhost" } }),
-    { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) } },
-    { waitUntil() {}, passThroughOnException() {} },
-  );
+async function freePort() {
+  const server = net.createServer();
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  await new Promise((resolve) => server.close(resolve));
+  return port;
 }
 
-test("server-renders the precedent exploration workspace", async () => {
-  const response = await render();
+async function waitForServer(url, processHandle, getOutput) {
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    if (processHandle.exitCode !== null) {
+      throw new Error(`Next.js exited before becoming ready.\n${getOutput()}`);
+    }
+    try {
+      const response = await fetch(url);
+      if (response.ok) return response;
+    } catch {
+      // The production server is still starting.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  throw new Error(`Timed out waiting for ${url}.\n${getOutput()}`);
+}
+
+test("standard Next.js production server renders the precedent exploration workspace", async (t) => {
+  const port = await freePort();
+  const nextBin = fileURLToPath(new URL("../node_modules/next/dist/bin/next", import.meta.url));
+  let output = "";
+  const processHandle = spawn(
+    process.execPath,
+    [nextBin, "start", "-H", "127.0.0.1", "-p", String(port)],
+    { cwd: fileURLToPath(new URL("..", import.meta.url)), env: { ...process.env, NODE_ENV: "production" } },
+  );
+  processHandle.stdout.on("data", (chunk) => { output += chunk; });
+  processHandle.stderr.on("data", (chunk) => { output += chunk; });
+  t.after(() => processHandle.kill());
+
+  const response = await waitForServer(`http://127.0.0.1:${port}/`, processHandle, () => output);
   assert.equal(response.status, 200);
   assert.match(response.headers.get("content-type") ?? "", /^text\/html\b/i);
 

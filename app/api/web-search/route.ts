@@ -1,7 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
+import type { Evidence } from "../../../lib/types";
+
+export const runtime = "nodejs";
+export const maxDuration = 120;
 
 const deepSeekEndpoint = "https://api.deepseek.com/chat/completions";
 const userAgent = "PrecedentStudio/1.1 (temporary source-grounded architectural research)";
+const MAX_SEARCH_ROUND = 5;
+const dimensionCache = new Map<string, { expiresAt: number; value: SearchDimensions }>();
 
 type Provider = "ArchDaily" | "gooood" | "Wikipedia" | "Web";
 type SourcePage = { id: string; title: string; text: string; url: string; imageUrl?: string; imageUrls?: string[]; provider: Provider; lexicalScore?: number };
@@ -105,14 +111,19 @@ async function readPublicPage(rawUrl: string, title: string, id: string, descrip
   }
 }
 
-async function archDailyPages(queries: string[], limit: number): Promise<SourcePage[]> {
+const sourceKey = (url: string) => url.replace(/[?#].*$/, "").replace(/\/$/, "").toLowerCase();
+
+async function archDailyPages(queries: string[], limit: number, excludedUrls = new Set<string>(), searchRound = 0): Promise<SourcePage[]> {
   const hits: (ArchDailyHit & { discoveryRank: number })[] = [];
-  for (const query of queries.slice(0, 4)) {
+  const offset = queries.length ? searchRound % queries.length : 0;
+  const roundQueries = [...queries.slice(offset), ...queries.slice(0, offset)].slice(0, 4);
+  for (const query of roundQueries) {
     try {
       // ArchDaily's Chinese search page is a client-side shell. Its public project
       // endpoint returns the actual Chinese catalogue records and image metadata.
       const endpoint = new URL("https://www.archdaily.com/search/api/v1/cn/projects");
       endpoint.searchParams.set("q", query);
+      endpoint.searchParams.set("page", String(searchRound + 1));
       const response = await fetch(endpoint, {
         signal: AbortSignal.timeout(18_000),
         headers: { "User-Agent": userAgent, Accept: "application/json" },
@@ -125,15 +136,15 @@ async function archDailyPages(queries: string[], limit: number): Promise<SourceP
 
   const uniqueHits = [...new Map(hits.flatMap((hit) => {
     const url = String(hit.url ?? "").trim();
-    if (!url || !isSafePublicUrl(url)) return [];
-    return [[url.replace(/[?#].*$/, "").toLowerCase(), hit] as const];
+    if (!url || !isSafePublicUrl(url) || excludedUrls.has(sourceKey(url))) return [];
+    return [[sourceKey(url), hit] as const];
   })).values()];
   const queryTerms = queries.join(" ").toLowerCase().split(/[\s，。、“”‘’：；！？,.!?;:()（）/]+/).filter((term) => term.length > 1);
   const selected = uniqueHits.map((hit) => {
     const searchable = `${hit.title ?? ""} ${hit.location ?? ""} ${hit.meta_description ?? ""} ${(hit.categories ?? []).map((item) => item.name).join(" ")}`.toLowerCase();
     const discoveryScore = queryTerms.reduce((score, term) => score + (searchable.includes(term) ? 1 : 0), 0) - hit.discoveryRank * .015;
     return { hit, discoveryScore };
-  }).sort((a, b) => b.discoveryScore - a.discoveryScore).slice(0, Math.max(limit * 2, 20));
+  }).sort((a, b) => b.discoveryScore - a.discoveryScore).slice(0, Math.max(limit + 4, 12));
 
   const pages = await Promise.all(selected.map(async ({ hit }, index) => {
     const url = String(hit.url ?? "").trim();
@@ -145,7 +156,7 @@ async function archDailyPages(queries: string[], limit: number): Promise<SourceP
     const images = [...new Set([...apiImages, ...(page.imageUrls ?? [])])].slice(0, 12);
     return { ...page, imageUrl: images[0] ?? page.imageUrl ?? "", imageUrls: images };
   }));
-  return pages.filter((page): page is SourcePage => Boolean(page)).slice(0, limit);
+  return pages.filter(Boolean).slice(0, limit) as SourcePage[];
 }
 
 async function goooodPages(searchText: string, limit: number): Promise<SourcePage[]> {
@@ -176,6 +187,9 @@ async function wikipediaPages(searchText: string, limit: number): Promise<Source
 const list = (value: unknown, max = 6) => Array.isArray(value) ? value.map((item) => String(item).trim()).filter(Boolean).slice(0, max) : [];
 
 async function deriveDimensions(apiKey: string, originalQuery: string, englishQuery: string): Promise<SearchDimensions> {
+  const cacheKey = `${originalQuery}\n${englishQuery}`.toLowerCase();
+  const cached = dimensionCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) return cached.value;
   try {
     const response = await fetch(deepSeekEndpoint, { method: "POST", signal: AbortSignal.timeout(20_000), headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" }, body: JSON.stringify({
       model: process.env.DEEPSEEK_MODEL ?? "deepseek-chat", temperature: 0, max_tokens: 520, response_format: { type: "json_object" },
@@ -186,7 +200,9 @@ async function deriveDimensions(apiKey: string, originalQuery: string, englishQu
     }) });
     if (!response.ok) throw new Error("dimension generation failed");
     const parsed = JSON.parse((await response.json()).choices?.[0]?.message?.content ?? "{}");
-    return { buildingTypes: list(parsed.buildingTypes), contexts: list(parsed.contexts), operations: list(parsed.operations), intentions: list(parsed.intentions), constraints: list(parsed.constraints), archdailyQueries: list(parsed.archdailyQueries, 4).length ? list(parsed.archdailyQueries, 4) : [originalQuery], fallbackQueryEn: String(parsed.fallbackQueryEn ?? englishQuery).trim().slice(0, 220) };
+    const value = { buildingTypes: list(parsed.buildingTypes), contexts: list(parsed.contexts), operations: list(parsed.operations), intentions: list(parsed.intentions), constraints: list(parsed.constraints), archdailyQueries: list(parsed.archdailyQueries, 4).length ? list(parsed.archdailyQueries, 4) : [originalQuery], fallbackQueryEn: String(parsed.fallbackQueryEn ?? englishQuery).trim().slice(0, 220) };
+    dimensionCache.set(cacheKey, { expiresAt: Date.now() + 30 * 60_000, value });
+    return value;
   } catch {
     return { buildingTypes: [], contexts: [], operations: [], intentions: [], constraints: [], archdailyQueries: [originalQuery], fallbackQueryEn: englishQuery };
   }
@@ -201,17 +217,19 @@ function pageScore(page: SourcePage, dimensions: SearchDimensions, originalQuery
 }
 
 export async function POST(request: NextRequest) {
-  const body = await request.json() as { query?: string; retrievalQueryEn?: string; limit?: number };
+  const body = await request.json() as { query?: string; retrievalQueryEn?: string; limit?: number; excludeUrls?: string[]; searchRound?: number };
   const originalQuery = String(body.query ?? "").trim();
   const searchText = String(body.retrievalQueryEn || originalQuery).trim();
   if (!searchText) return NextResponse.json({ error: "Query is required" }, { status: 400 });
   const apiKey = process.env.DEEPSEEK_API_KEY;
   if (!apiKey) return NextResponse.json({ error: "Web evidence extraction is not configured" }, { status: 503 });
   const limit = Math.min(16, Math.max(8, Number(body.limit) || 12));
+  const searchRound = Math.min(MAX_SEARCH_ROUND, Math.max(0, Math.floor(Number(body.searchRound) || 0)));
+  const excludedUrls = new Set((body.excludeUrls ?? []).map((url) => sourceKey(String(url))));
 
   try {
     const dimensions = await deriveDimensions(apiKey, originalQuery || searchText, searchText);
-    let pages = await archDailyPages(dimensions.archdailyQueries, Math.max(limit, 12));
+    let pages = await archDailyPages(dimensions.archdailyQueries, Math.max(limit, 12), excludedUrls, searchRound);
     if (pages.length < limit) {
       const fallback = await Promise.allSettled([
         goooodPages([dimensions.buildingTypes[0], dimensions.contexts[0], dimensions.operations[0]].filter(Boolean).join(" ") || originalQuery, Math.ceil(limit / 2)),
@@ -221,12 +239,12 @@ export async function POST(request: NextRequest) {
     }
     const seen = new Set<string>();
     pages = pages.filter((page) => {
-      const key = page.url.replace(/[?#].*$/, "").toLowerCase();
-      if (seen.has(key)) return false;
+      const key = sourceKey(page.url);
+      if (seen.has(key) || excludedUrls.has(key)) return false;
       seen.add(key);
       return true;
     }).map((page) => ({ ...page, lexicalScore: pageScore(page, dimensions, originalQuery || searchText) })).sort((a, b) => (b.lexicalScore ?? 0) - (a.lexicalScore ?? 0)).slice(0, Math.max(limit, 12));
-    if (!pages.length) return NextResponse.json({ error: "No readable architectural sources found", evidence: [], searched: 0 }, { status: 502 });
+    if (!pages.length) return NextResponse.json({ evidence: [], searched: 0, verified: 0, providers: [], dimensions, searchRound, nextRound: searchRound + 1, hasMore: searchRound < MAX_SEARCH_ROUND });
 
     const compactPages = pages.map(({ id, title, text, url, provider, lexicalScore }) => ({ id, title, text: text.slice(0, 5000), url, provider, lexicalScore }));
     const modelResponse = await fetch(deepSeekEndpoint, { method: "POST", signal: AbortSignal.timeout(45_000), headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" }, body: JSON.stringify({
@@ -242,7 +260,7 @@ export async function POST(request: NextRequest) {
     const byId = new Map(pages.map((page) => [page.id, page]));
     const projectSeen = new Set<string>();
     const capturedAt = new Date().toISOString();
-    const evidence = extracted.flatMap((entry: Record<string, unknown>, index: number) => {
+    const evidence = (extracted.flatMap((entry: Record<string, unknown>, index: number): Evidence[] => {
       const page = byId.get(String(entry.id ?? ""));
       const strategy = String(entry.strategy ?? "").trim();
       const intention = String(entry.intention ?? "").trim();
@@ -257,9 +275,9 @@ export async function POST(request: NextRequest) {
         sourceUrl: page.url, imageUrl: page.imageUrl || "", imageUrls: page.imageUrls ?? (page.imageUrl ? [page.imageUrl] : []), imageDescriptionUrl: page.url,
         imageLicense: "See source page", imageArtist: "", fullText: page.text, sourceKind: "web", sourceProvider: page.provider, capturedAt,
         verificationStatus: "machine_verified", relevance, matchedDimensions: list(entry.matchedDimensions, 8) }];
-    }).sort((a, b) => b.relevance - a.relevance).slice(0, limit);
+    }) as Evidence[]).sort((a: Evidence, b: Evidence) => (b.relevance ?? 0) - (a.relevance ?? 0)).slice(0, limit);
 
-    return NextResponse.json({ evidence, searched: pages.length, verified: evidence.length, providers: [...new Set(pages.map((page) => page.provider))], dimensions });
+    return NextResponse.json({ evidence, searched: pages.length, verified: evidence.length, providers: [...new Set(pages.map((page) => page.provider))], dimensions, searchRound, nextRound: searchRound + 1, hasMore: searchRound < MAX_SEARCH_ROUND });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "Web search failed", evidence: [] }, { status: 502 });
   }

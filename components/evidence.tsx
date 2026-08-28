@@ -159,7 +159,8 @@ export function EvidenceDetail({
     const range = current.getRangeAt(0);
     if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return;
     const getSourceOffset = (node: Node, offset: number) => {
-      const element = (node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement)?.closest<HTMLElement>("[data-source-start]");
+      const origin = node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement;
+      const element = origin?.closest<HTMLElement>("[data-source-start]");
       if (!element || !root.contains(element)) return null;
       const local = document.createRange();
       local.selectNodeContents(element);

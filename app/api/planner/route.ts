@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 
+export const runtime = "nodejs";
+export const maxDuration = 120;
+
 type EvidenceRecord = { id: string; project: string; strategy: string; intention: string; quote: string };
 type EvidenceDocument = {
   documentId: string;
