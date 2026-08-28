@@ -14,6 +14,7 @@ import {
 import { EvidenceCard, EvidenceDetail } from "../components/evidence";
 import { MarkdownMessage } from "../components/chat-message";
 import { ChatPanel } from "../components/chat-panel";
+import { EvidenceWaterfall } from "../components/evidence-waterfall";
 import {
   BATCH_SIZE,
   evidenceSource,
@@ -40,6 +41,7 @@ import type {
   EvidenceCitation,
   EvidenceDetailSelection,
   EvidenceDocument,
+  ExploreQuery,
   ExplorationReport,
   ProjectState,
   Proposal,
@@ -77,6 +79,8 @@ export default function Home() {
   const [workspacePercent, setWorkspacePercent] = useState(70);
   const [expandedQueries, setExpandedQueries] = useState<Record<string, boolean>>({});
   const [queryCanvasHeights, setQueryCanvasHeights] = useState<Record<string, number>>({});
+  const [loadingMoreQueries, setLoadingMoreQueries] = useState<Record<string, boolean>>({});
+  const [exhaustedSourceKeys, setExhaustedSourceKeys] = useState<Record<string, boolean>>({});
   const [detailSelection, setDetailSelection] = useState<EvidenceDetailSelection | null>(null);
   const [reportSummary, setReportSummary] = useState("");
   const [reportData, setReportData] = useState<ExplorationReport | null>(null);
@@ -91,6 +95,10 @@ export default function Home() {
   const chatPinnedToBottom = useRef(true);
   const proposalRef = useRef<HTMLDivElement>(null);
   const evidencePlannerVersions = useRef<Map<string, number>>(new Map());
+  const loadingMoreRef = useRef<Set<string>>(new Set());
+  const exhaustedSources = useRef<Set<string>>(new Set());
+  const webSearchRounds = useRef<Map<string, number>>(new Map());
+  const topicsRef = useRef<Topic[]>([]);
   const importProjectRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -122,6 +130,10 @@ export default function Home() {
       queryCanvasHeights,
     });
   }, [expandedQueries, queryCanvasHeights, uiReady, workspacePercent]);
+
+  useEffect(() => {
+    topicsRef.current = topics;
+  }, [topics]);
 
   useEffect(() => {
     const thread = chatThreadRef.current;
@@ -353,7 +365,7 @@ export default function Home() {
     );
   };
 
-  const startPanelResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+  const startPanelResize = (event: ReactPointerEvent<HTMLButtonElement>) => {
     if (!shellRef.current) return;
     event.preventDefault();
     const rect = shellRef.current.getBoundingClientRect();
@@ -370,39 +382,29 @@ export default function Home() {
     window.addEventListener("pointerup", end, { once: true });
   };
 
-  const toggleQueryCanvas = (queryId: string) => {
-    setExpandedQueries((items) => ({ ...items, [queryId]: !items[queryId] }));
-  };
-
-  const startQueryCanvasResize = (queryId: string, event: ReactPointerEvent<HTMLButtonElement>) => {
+  const startQueryCanvasResize = (event: ReactPointerEvent<HTMLButtonElement>, queryId: string) => {
     event.preventDefault();
-    event.stopPropagation();
-    const canvas = event.currentTarget.closest(".query-canvas-shell") as HTMLElement | null;
-    if (!canvas) return;
+    const shell = event.currentTarget.parentElement;
+    if (!shell) return;
     const startY = event.clientY;
-    const initialHeight = canvas.getBoundingClientRect().height;
-    let nextHeight = initialHeight;
-    let frame = 0;
+    const startHeight = shell.getBoundingClientRect().height;
+    const maxHeight = Math.min(window.innerHeight * 0.82, 920);
+    let nextHeight = startHeight;
     const move = (pointer: PointerEvent) => {
-      nextHeight = clamp(initialHeight + pointer.clientY - startY, 240, 1800);
-      if (frame) return;
-      frame = window.requestAnimationFrame(() => {
-        frame = 0;
-        canvas.style.height = `${nextHeight}px`;
-      });
+      nextHeight = clamp(startHeight + pointer.clientY - startY, 300, maxHeight);
+      shell.style.setProperty("--query-canvas-height", `${nextHeight}px`);
     };
     const end = () => {
-      if (frame) window.cancelAnimationFrame(frame);
-      const height = Math.round(nextHeight);
-      setQueryCanvasHeights((items) => ({ ...items, [queryId]: height }));
-      canvas.style.height = `${height}px`;
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", end);
-      document.body.classList.remove("is-resizing-query-canvas");
+      setQueryCanvasHeights((items) => ({ ...items, [queryId]: Math.round(nextHeight) }));
     };
-    document.body.classList.add("is-resizing-query-canvas");
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", end, { once: true });
+  };
+
+  const toggleQueryCanvas = (queryId: string) => {
+    setExpandedQueries((items) => ({ ...items, [queryId]: !items[queryId] }));
   };
 
   const translateEvidence = async (evidence: Evidence[]) => {
@@ -431,10 +433,15 @@ export default function Home() {
     if (!topic || !query || query.status === "running") return;
 
     const sourceMode = forcedMode ?? query.sourceMode ?? "local";
-    const shouldAutoExpand = !query.evidence.some((item) => evidenceSource(item) === sourceMode);
 
     setProposals((items) => items.filter((proposal) => proposal.queryId !== queryId));
     evidencePlannerVersions.current.set(queryId, (evidencePlannerVersions.current.get(queryId) ?? 0) + 1);
+    const sourceKey = `${queryId}:${sourceMode}`;
+    exhaustedSources.current.delete(sourceKey);
+    if (sourceMode === "web") {
+      webSearchRounds.current.set(sourceKey, 0);
+    }
+    setExhaustedSourceKeys((items) => ({ ...items, [sourceKey]: false }));
     patchQuery(queryId, (item) => ({ ...item, sourceMode, savedView: false, status: "running" }));
     let retrievalTextEn = query.retrievalTextEn ?? query.text;
     try {
@@ -454,19 +461,29 @@ export default function Home() {
     let rawResults: Evidence[] = [];
     if (sourceMode === "web") {
       try {
-        const response = await fetch("/api/web-search", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ query: query.text, retrievalQueryEn: retrievalTextEn, limit: 16 }),
-        });
-        const payload = await response.json();
-        rawResults = Array.isArray(payload.evidence) ? payload.evidence : [];
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          const searchRound = webSearchRounds.current.get(sourceKey) ?? attempt;
+          const response = await fetch("/api/web-search", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ query: query.text, retrievalQueryEn: retrievalTextEn, limit: BATCH_SIZE, searchRound }),
+          });
+          if (!response.ok) throw new Error(`Web search returned ${response.status}`);
+          const payload = await response.json();
+          rawResults = Array.isArray(payload.evidence) ? payload.evidence : [];
+          webSearchRounds.current.set(sourceKey, Number.isFinite(payload.nextRound) ? Number(payload.nextRound) : searchRound + 1);
+          if (payload.hasMore === false) {
+            exhaustedSources.current.add(sourceKey);
+            setExhaustedSourceKeys((items) => ({ ...items, [sourceKey]: true }));
+          }
+          if (rawResults.length || payload.hasMore === false) break;
+        }
       } catch {
         rawResults = [];
       }
     } else {
       rawResults = corpus.length
-        ? searchCorpus(corpus, retrievalTextEn, 32).map((item) => ({ ...item, sourceKind: "local" as const, verificationStatus: "curated" as const }))
+        ? searchCorpus(corpus, retrievalTextEn, 64).map((item) => ({ ...item, sourceKind: "local" as const, verificationStatus: "curated" as const }))
         : [];
     }
     const translated = await translateEvidence(rawResults);
@@ -488,31 +505,38 @@ export default function Home() {
       ...item,
       sourceMode,
       retrievalTextEn,
+      lastRunText: query.text.trim(),
       status: "complete",
       evidence: merged,
       visibleEvidenceIds: firstBatch.map((entry) => entry.id),
       seenEvidenceIds: firstBatch.map((entry) => entry.id),
       savedView: false,
     }));
-    if (shouldAutoExpand) {
+    if (firstBatch.length) {
       setExpandedQueries((items) => ({ ...items, [queryId]: true }));
-      setQueryCanvasHeights((items) => ({ ...items, [queryId]: items[queryId] ?? 520 }));
     }
     recordDecision("query_run", `${topic.name}: ${query.text}`);
     if (firstBatch.length) requestEvidenceAssessment(topic, { ...query, retrievalTextEn, evidence: firstBatch }, firstBatch);
   };
 
-  const switchQuerySource = (topicId: string, queryId: string, sourceMode: "local" | "web") => {
+  const switchQuerySource = (_topicId: string, queryId: string, sourceMode: "local" | "web") => {
     const query = topics.flatMap((topic) => topic.queries).find((item) => item.id === queryId);
     if (!query || query.status === "running") return;
     const cached = query.evidence.filter((item) => evidenceSource(item) === sourceMode && !item.rejected);
     if (!cached.length) {
-      void runQuery(topicId, queryId, sourceMode);
+      patchQuery(queryId, (item) => ({
+        ...item,
+        sourceMode,
+        status: "idle",
+        savedView: false,
+        visibleEvidenceIds: [],
+      }));
       return;
     }
     patchQuery(queryId, (item) => ({
       ...item,
       sourceMode,
+      status: "complete",
       savedView: false,
       visibleEvidenceIds: cached.slice(0, BATCH_SIZE).map((entry) => entry.id),
       seenEvidenceIds: [...new Set([...(item.seenEvidenceIds ?? []), ...cached.slice(0, BATCH_SIZE).map((entry) => entry.id)])],
@@ -520,21 +544,116 @@ export default function Home() {
     setExpandedQueries((items) => ({ ...items, [queryId]: true }));
   };
 
-  const showNextEvidenceBatch = (queryId: string) => {
-    patchQuery(queryId, (query) => {
-      const pool = query.evidence.filter((item) => !item.rejected && evidenceSource(item) === (query.sourceMode ?? "local"));
-      const current = new Set(query.visibleEvidenceIds ?? []);
-      const seen = new Set(query.seenEvidenceIds ?? []);
-      let next = pool.filter((item) => !seen.has(item.id)).slice(0, BATCH_SIZE);
-      if (!next.length) next = pool.filter((item) => !current.has(item.id)).slice(0, BATCH_SIZE);
-      if (!next.length) next = pool.slice(0, BATCH_SIZE);
-      return {
-        ...query,
-        savedView: false,
-        visibleEvidenceIds: next.map((item) => item.id),
-        seenEvidenceIds: [...new Set([...(query.seenEvidenceIds ?? []), ...next.map((item) => item.id)])],
-      };
-    });
+  const fetchMoreWebEvidence = async (topicId: string, queryId: string, revealResults: boolean) => {
+    const sourceKey = `${queryId}:web`;
+    if (loadingMoreRef.current.has(sourceKey) || exhaustedSources.current.has(sourceKey)) return;
+    const topic = topicsRef.current.find((item) => item.id === topicId);
+    const query = topic?.queries.find((item) => item.id === queryId);
+    if (!topic || !query || query.status === "running") return;
+
+    loadingMoreRef.current.add(sourceKey);
+    setLoadingMoreQueries((items) => ({ ...items, [queryId]: true }));
+    try {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const latestQuery = topicsRef.current
+          .find((item) => item.id === topicId)?.queries.find((item) => item.id === queryId);
+        if (!latestQuery) return;
+        const existingUrls = latestQuery.evidence
+          .filter((item) => evidenceSource(item) === "web")
+          .map((item) => item.sourceUrl)
+          .filter(Boolean);
+        const searchRound = webSearchRounds.current.get(sourceKey) ?? 1;
+        const response = await fetch("/api/web-search", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            query: latestQuery.text,
+            retrievalQueryEn: latestQuery.retrievalTextEn ?? latestQuery.text,
+            limit: BATCH_SIZE,
+            excludeUrls: existingUrls,
+            searchRound,
+          }),
+        });
+        if (!response.ok) throw new Error(`Web search returned ${response.status}`);
+        const payload = await response.json();
+        webSearchRounds.current.set(sourceKey, Number.isFinite(payload.nextRound) ? Number(payload.nextRound) : searchRound + 1);
+        const rawResults: Evidence[] = Array.isArray(payload.evidence) ? payload.evidence : [];
+        const translated = await translateEvidence(rawResults);
+        const currentQuery = topicsRef.current
+          .find((item) => item.id === topicId)?.queries.find((item) => item.id === queryId);
+        if (!currentQuery) return;
+        const existingById = new Map(currentQuery.evidence.map((item) => [item.id, item]));
+        const existingUrlSet = new Set(existingUrls);
+        const incoming = translated
+          .filter((item) => !existingById.has(item.id) && !existingUrlSet.has(item.sourceUrl))
+          .map((item) => ({
+            ...item,
+            saved: existingById.get(item.id)?.saved,
+            rejected: existingById.get(item.id)?.rejected,
+            annotations: existingById.get(item.id)?.annotations,
+            annotationDisplay: existingById.get(item.id)?.annotationDisplay,
+          }));
+        if (incoming.length) {
+          patchQuery(queryId, (item) => {
+            const visible = new Set(item.visibleEvidenceIds ?? []);
+            const reveal = revealResults ? incoming.filter((entry) => !entry.rejected).slice(0, BATCH_SIZE) : [];
+            reveal.forEach((entry) => visible.add(entry.id));
+            return {
+              ...item,
+              evidence: [...item.evidence, ...incoming],
+              visibleEvidenceIds: [...visible],
+              seenEvidenceIds: [...new Set([...(item.seenEvidenceIds ?? []), ...reveal.map((entry) => entry.id)])],
+            };
+          });
+          if (payload.hasMore === false) {
+            exhaustedSources.current.add(sourceKey);
+            setExhaustedSourceKeys((items) => ({ ...items, [sourceKey]: true }));
+          }
+          return;
+        }
+        if (payload.hasMore === false) {
+          exhaustedSources.current.add(sourceKey);
+          setExhaustedSourceKeys((items) => ({ ...items, [sourceKey]: true }));
+          return;
+        }
+      }
+    } catch {
+      // A transient network failure is not evidence that the source has been exhausted.
+    } finally {
+      loadingMoreRef.current.delete(sourceKey);
+      setLoadingMoreQueries((items) => ({ ...items, [queryId]: false }));
+    }
+  };
+
+  const appendNextEvidencePage = async (topicId: string, queryId: string) => {
+    const query = topicsRef.current
+      .find((item) => item.id === topicId)?.queries.find((item) => item.id === queryId);
+    if (!query || query.savedView || query.status === "running") return;
+    const sourceMode = query.sourceMode ?? "local";
+    const visible = new Set(query.visibleEvidenceIds ?? []);
+    const pool = query.evidence.filter((item) => !item.rejected && evidenceSource(item) === sourceMode);
+    const next = pool.filter((item) => !visible.has(item.id)).slice(0, BATCH_SIZE);
+
+    if (next.length) {
+      patchQuery(queryId, (item) => ({
+        ...item,
+        visibleEvidenceIds: [...new Set([...(item.visibleEvidenceIds ?? []), ...next.map((entry) => entry.id)])],
+        seenEvidenceIds: [...new Set([...(item.seenEvidenceIds ?? []), ...next.map((entry) => entry.id)])],
+      }));
+      if (sourceMode === "local") {
+        void Promise.all(next.map((item) => loadProjectDetail(item.projectId).catch(() => null)));
+      }
+      const sourceVisibleCount = pool.filter((item) => visible.has(item.id)).length;
+      const remaining = pool.length - sourceVisibleCount - next.length;
+      if (sourceMode === "web" && remaining <= BATCH_SIZE * 2) {
+        void fetchMoreWebEvidence(topicId, queryId, false);
+      }
+      return;
+    }
+
+    if (sourceMode === "web") {
+      await fetchMoreWebEvidence(topicId, queryId, true);
+    }
   };
 
   const toggleTopic = (topicId: string) => {
@@ -701,15 +820,6 @@ export default function Home() {
     recordDecision("query_added", `${topicId}: ${queryText.trim()}`);
   };
 
-  const editQuery = (queryId: string) => {
-    const existing = topics.flatMap((topic) => topic.queries).find((query) => query.id === queryId);
-    if (!existing) return;
-    const nextText = window.prompt("编辑查询", existing.text);
-    if (!nextText?.trim()) return;
-    patchQuery(queryId, (query) => ({ ...query, text: nextText.trim(), status: "idle", evidence: [] }));
-    recordDecision("query_edited", `${existing.text} -> ${nextText.trim()}`);
-  };
-
   const archiveQuery = (queryId: string) => {
     evidencePlannerVersions.current.set(queryId, (evidencePlannerVersions.current.get(queryId) ?? 0) + 1);
     setTopics((items) => items.map((topic) => ({
@@ -833,6 +943,10 @@ export default function Home() {
     setDraftInstruction("");
     setExpandedQueries({});
     setQueryCanvasHeights({});
+    setLoadingMoreQueries({});
+    setExhaustedSourceKeys({});
+    exhaustedSources.current.clear();
+    webSearchRounds.current.clear();
     setDetailSelection(null);
     setChatCitations([]);
     setReportSummary("");
@@ -1075,6 +1189,10 @@ export default function Home() {
       setCommandBundles(Array.isArray(payload.commandBundles) ? payload.commandBundles : []);
       setExpandedQueries({});
       setQueryCanvasHeights({});
+      setLoadingMoreQueries({});
+      setExhaustedSourceKeys({});
+      exhaustedSources.current.clear();
+      webSearchRounds.current.clear();
       setDetailSelection(null);
       setReportSummary("");
       setReportData(null);
@@ -1241,25 +1359,44 @@ export default function Home() {
                       const savedCount = poolEvidence.filter((item) => item.saved).length;
                       const annotatedCount = poolEvidence.filter((item) => item.annotations?.length).length;
                       const expanded = Boolean(expandedQueries[query.id]);
-                      const canvasHeight = queryCanvasHeights[query.id] ?? 520;
+                      const hiddenEvidenceCount = sourceEvidence.filter((item) => !(query.visibleEvidenceIds ?? []).includes(item.id)).length;
+                      const sourceExhausted = Boolean(exhaustedSourceKeys[`${query.id}:${sourceMode}`]);
+                      const hasMoreEvidence = !query.savedView && (hiddenEvidenceCount > 0 || (sourceMode === "web" && !sourceExhausted));
+                      const loadingMore = Boolean(loadingMoreQueries[query.id]);
+                      const queryDirty = Boolean(query.lastRunText && query.lastRunText !== query.text.trim());
                       const queryProposals = proposals.filter((proposal) => proposal.queryId === query.id);
                       return (
                         <div className={`query-row ${query.status} ${expanded ? "query-expanded" : ""}`} key={query.id}>
                           <div className="query-index">Q{queryIndex + 1}</div>
                           <div className="query-main">
-                            <button
-                              className="query-title-toggle"
-                              onClick={() => activeEvidence.length && toggleQueryCanvas(query.id)}
-                              aria-expanded={expanded}
-                              disabled={!activeEvidence.length}
-                            >
-                              <span className={`query-chevron ${expanded ? "open" : ""}`}>›</span>
-                              <span>{query.text}</span>
-                            </button>
+                            <form className="query-search-form" onSubmit={(event) => {
+                              event.preventDefault();
+                              if (query.text.trim()) void runQuery(topic.id, query.id);
+                            }}>
+                              <button
+                                type="button"
+                                className="query-expand-button"
+                                onClick={() => activeEvidence.length && toggleQueryCanvas(query.id)}
+                                aria-label={expanded ? "收起案例" : "展开案例"}
+                                aria-expanded={expanded}
+                                disabled={!activeEvidence.length}
+                              ><span className={`query-chevron ${expanded ? "open" : ""}`}>›</span></button>
+                              <input
+                                className="query-search-input"
+                                value={query.text}
+                                onChange={(event) => patchQuery(query.id, (item) => ({ ...item, text: event.target.value }))}
+                                aria-label={`Q${queryIndex + 1} 探索问题`}
+                                placeholder="输入想探索的设计问题"
+                              />
+                              <button className="query-search-submit" type="submit" disabled={!query.text.trim() || query.status === "running"}>
+                                {query.status === "running" ? "检索中…" : query.status === "complete" && !queryDirty ? "重新检索" : "检索"}
+                              </button>
+                            </form>
                             <div className={`query-meta ${query.status === "idle" ? "muted" : ""}`}>
                               {query.status === "running" && <><span className="loading-dot" /> 正在检索来源可追溯命题…</>}
-                              {query.status === "complete" && <><span className="status-dot" /> {sourceMode === "web" ? "联网探索" : "案例库"} · {sourceEvidence.length} 个先例 · {strategyCount} 种策略{savedCount ? ` · 收藏 ${savedCount}` : ""}</>}
-                              {query.status === "idle" && "等待探索"}
+                              {query.status === "complete" && queryDirty && <>问题已修改 · 按 Enter 或点击检索更新结果</>}
+                              {query.status === "complete" && !queryDirty && <><span className="status-dot" /> {sourceMode === "web" ? "联网探索" : "案例库"} · {sourceEvidence.length} 个先例 · {strategyCount} 种策略{savedCount ? ` · 收藏 ${savedCount}` : ""}</>}
+                              {query.status === "idle" && "输入问题后按 Enter 或点击检索"}
                             </div>
 
                             <div className="query-source-toolbar">
@@ -1273,45 +1410,51 @@ export default function Home() {
                             {expanded && activeEvidence.length > 0 && (
                               <div className="query-results-expanded">
                                 <div className="query-results-toolbar">
-                                  <span>{query.savedView ? `用户证据 · ${activeEvidence.length} 项` : `${sourceMode === "web" ? "联网证据" : "案例库"} · 当前 ${activeEvidence.length} 项 · 已浏览 ${(query.seenEvidenceIds ?? []).length} 项`}</span>
+                                  <span>{query.savedView ? `用户证据 · ${activeEvidence.length} 项` : `${sourceMode === "web" ? "联网证据" : "案例库"} · 已展示 ${activeEvidence.length} 项`}</span>
                                   <div>
-                                    <button disabled={query.savedView || !sourceEvidence.length} onClick={() => showNextEvidenceBatch(query.id)}>换一批</button>
                                     <button className={query.savedView ? "active" : ""} onClick={() => patchQuery(query.id, (item) => ({ ...item, savedView: !item.savedView }))}>♥ 已收藏 {savedCount}{annotatedCount ? ` · 批注 ${annotatedCount}` : ""}</button>
                                   </div>
                                 </div>
-                                <div className="query-canvas-shell" style={{ height: `${canvasHeight}px` }}>
+                                <div
+                                  className="query-canvas-shell"
+                                  style={{ "--query-canvas-height": `${queryCanvasHeights[query.id] ?? 560}px` } as CSSProperties}
+                                >
                                   <div className="query-canvas-clip">
-                                    <div className="query-canvas-grid">
-                                    {activeEvidence.map((item) => (
-                                      <EvidenceCard
-                                        key={item.id}
-                                        item={item}
-                                        onOpen={() => setDetailSelection({ topicId: topic.id, queryId: query.id, evidenceId: item.id })}
-                                        onToggle={(action) => toggleEvidence(topic.id, query.id, item.id, action)}
-                                        onCite={() => citeEvidence(topic.id, query.id, item)}
-                                        onAddAnnotation={() => promptCaseAnnotation(query.id, item.id)}
-                                        onToggleAnnotationDisplay={() => toggleAnnotationDisplay(query.id, item.id)}
-                                        onDragStart={(event) => {
-                                          draggedEvidence.current = { queryId: query.id, evidenceId: item.id };
-                                          event.dataTransfer.effectAllowed = "move";
-                                          event.dataTransfer.setData("text/plain", item.id);
-                                        }}
-                                        onDrop={(event) => {
-                                          event.preventDefault();
-                                          const source = draggedEvidence.current;
-                                          if (source?.queryId === query.id) reorderEvidence(query.id, source.evidenceId, item.id);
-                                          draggedEvidence.current = null;
-                                        }}
-                                      />
-                                    ))}
-                                    </div>
+                                    <EvidenceWaterfall
+                                      hasMore={hasMoreEvidence}
+                                      loading={loadingMore}
+                                      onLoadMore={() => void appendNextEvidencePage(topic.id, query.id)}
+                                    >
+                                      {activeEvidence.map((item) => (
+                                        <EvidenceCard
+                                          key={item.id}
+                                          item={item}
+                                          onOpen={() => setDetailSelection({ topicId: topic.id, queryId: query.id, evidenceId: item.id })}
+                                          onToggle={(action) => toggleEvidence(topic.id, query.id, item.id, action)}
+                                          onCite={() => citeEvidence(topic.id, query.id, item)}
+                                          onAddAnnotation={() => promptCaseAnnotation(query.id, item.id)}
+                                          onToggleAnnotationDisplay={() => toggleAnnotationDisplay(query.id, item.id)}
+                                          onDragStart={(event) => {
+                                            draggedEvidence.current = { queryId: query.id, evidenceId: item.id };
+                                            event.dataTransfer.effectAllowed = "move";
+                                            event.dataTransfer.setData("text/plain", item.id);
+                                          }}
+                                          onDrop={(event) => {
+                                            event.preventDefault();
+                                            const source = draggedEvidence.current;
+                                            if (source?.queryId === query.id) reorderEvidence(query.id, source.evidenceId, item.id);
+                                            draggedEvidence.current = null;
+                                          }}
+                                        />
+                                      ))}
+                                    </EvidenceWaterfall>
                                   </div>
                                   <button
-                                    className="query-canvas-resize"
-                                    onPointerDown={(event) => startQueryCanvasResize(query.id, event)}
-                                    aria-label="拖动调整子问题案例区域高度"
-                                    title="拖动调整高度"
-                                  ><span /></button>
+                                    type="button"
+                                    className="query-canvas-resizer"
+                                    aria-label="调整案例浏览区域高度"
+                                    onPointerDown={(event) => startQueryCanvasResize(event, query.id)}
+                                  />
                                 </div>
                               </div>
                             )}
@@ -1322,8 +1465,6 @@ export default function Home() {
                             {queryProposals.map((proposal, index) => renderProposalCard(proposal, index === 0))}
                           </div>
                           <div className="row-actions">
-                            <button className="primary-action" onClick={() => runQuery(topic.id, query.id)}>{query.status === "complete" ? "重新检索" : "检索"}</button>
-                            <button onClick={() => editQuery(query.id)}>编辑</button>
                             <button onClick={() => archiveQuery(query.id)}>归档</button>
                           </div>
                         </div>

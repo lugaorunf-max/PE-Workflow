@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 
+export const runtime = "nodejs";
+export const maxDuration = 60;
+
 type LanguageBody = {
   mode?: "query_to_en" | "evidence_to_zh";
   text?: string;

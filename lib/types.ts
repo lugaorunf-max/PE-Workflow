@@ -32,8 +32,11 @@ export type EvidenceAnnotation = {
 
 export type Evidence = CorpusItem & {
   sourceKind?: "local" | "web";
+  sourceProvider?: "ArchDaily" | "gooood" | "Wikipedia" | "Web";
   capturedAt?: string;
   verificationStatus?: "curated" | "machine_verified";
+  relevance?: number;
+  matchedDimensions?: string[];
   fullText?: string;
   imageUrls?: string[];
   saved?: boolean;
@@ -49,6 +52,7 @@ export type QueryStatus = "idle" | "running" | "complete";
 export type ExploreQuery = {
   id: string;
   text: string;
+  lastRunText?: string;
   retrievalTextEn?: string;
   status: QueryStatus;
   evidence: Evidence[];
