@@ -12,6 +12,8 @@ const eslintConfig = defineConfig([
     ".next/**",
     ".vinext/**",
     ".wrangler/**",
+    ".edgeone/**",
+    ".tef_dist/**",
     "dist/**",
     "out/**",
     "build/**",

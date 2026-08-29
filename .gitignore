@@ -35,3 +35,7 @@ yarn-error.log*
 .vercel
 .DS_Store
 *.pem
+
+# Tencent Cloud EdgeOne
+/.edgeone/
+/.tef_dist/
