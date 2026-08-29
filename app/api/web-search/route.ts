@@ -21,12 +21,22 @@ type ArchDailyHit = {
   year?: string;
   location?: string;
   meta_description?: string;
-  categories?: { name?: string }[];
+  categories?: unknown;
   featured_images?: ArchDailyImage;
   miniatures?: ArchDailyImage[];
 };
 
 const normalise = (value: string) => value.replace(/\s+/g, " ").trim();
+const categoryText = (value: unknown): string => {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value.map(categoryText).filter(Boolean).join(" ");
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    if (typeof record.name === "string") return record.name;
+    return Object.values(record).map(categoryText).filter(Boolean).join(" ");
+  }
+  return "";
+};
 const decodeEntities = (value: string) => value
   .replace(/&#x([0-9a-f]+);/gi, (_, code) => String.fromCodePoint(Number.parseInt(code, 16)))
   .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number.parseInt(code, 10)))
@@ -141,7 +151,7 @@ async function archDailyPages(queries: string[], limit: number, excludedUrls = n
   })).values()];
   const queryTerms = queries.join(" ").toLowerCase().split(/[\s，。、“”‘’：；！？,.!?;:()（）/]+/).filter((term) => term.length > 1);
   const selected = uniqueHits.map((hit) => {
-    const searchable = `${hit.title ?? ""} ${hit.location ?? ""} ${hit.meta_description ?? ""} ${(hit.categories ?? []).map((item) => item.name).join(" ")}`.toLowerCase();
+    const searchable = `${hit.title ?? ""} ${hit.location ?? ""} ${hit.meta_description ?? ""} ${categoryText(hit.categories)}`.toLowerCase();
     const discoveryScore = queryTerms.reduce((score, term) => score + (searchable.includes(term) ? 1 : 0), 0) - hit.discoveryRank * .015;
     return { hit, discoveryScore };
   }).sort((a, b) => b.discoveryScore - a.discoveryScore).slice(0, Math.max(limit + 4, 12));
